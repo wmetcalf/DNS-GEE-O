@@ -43,7 +43,10 @@ kill_tree() {  # $1 pid
   [ -n "$1" ] || return 0
   if [ -d /proc/1 ]; then
     for c in /proc/[0-9]*; do
-      cp="$(cut -d' ' -f4 "$c/stat" 2>/dev/null || true)"   # (an entry may vanish mid-scan: not fatal under set -e)
+      # pure shell (no fork per entry): the ppid is the 2nd field AFTER the ")" that closes
+      # the comm — a comm with spaces would break a naive field count
+      st=""; IFS= read -r st < "$c/stat" 2>/dev/null || continue   # (an entry may vanish mid-scan)
+      st="${st##*) }"; set -- "$1" $st; cp="$3"; set -- "$1"
       [ "$cp" = "$1" ] && kill_tree "${c#/proc/}"
     done
   fi
@@ -157,7 +160,7 @@ find "$DATA_DIR" -maxdepth 1 -name '.*.tmp' -mmin +60 -type f -delete 2>/dev/nul
 # is generous — a full refresh on a slow network is a dozen downloads at their own timeouts —
 # and a replica that still times out serves with what the volume has and says so.
 REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
-LOCK_WAIT="${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}"
+LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
 locked_refresh() {  # runs data_refresh.py under the lock; args pass through
   with_refresh_lock "$LOCK_WAIT" python /app/tools/data_refresh.py "$@" || {
     rc=$?
@@ -169,7 +172,12 @@ locked_refresh() {  # runs data_refresh.py under the lock; args pass through
 if [ ! -d "$IMAGE_DATA" ]; then
   :   # nothing to sync (an image built without data-image): don't even take the lock
 elif command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
-  ( flock -w 600 9 || exit 0; sync_image_data ) 9>>"$REFRESH_LOCK"
+  # in the BACKGROUND under `wait`: a foreground flock waiting on another replica's refresh
+  # would defer the TERM trap for up to 600 s (a docker stop would be SIGKILLed, exit 137)
+  ( flock -w 600 9 || { echo "warning: refresh lock held for 600s; image data sync skipped this start" >&2; exit 0; }; sync_image_data ) 9>>"$REFRESH_LOCK" &
+  INIT_PID=$!
+  wait "$INIT_PID" || true
+  INIT_PID=""
 else
   sync_image_data
 fi
@@ -199,7 +207,8 @@ fi
 
 # Background data refresh loop
 if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
-  REFRESH_SECONDS="${DNSGEEO_DATA_REFRESH_SECONDS:-$((DATA_REFRESH_HOURS * 3600))}"   # seconds override: tests
+  REFRESH_SECONDS="$(num_or "${DNSGEEO_DATA_REFRESH_SECONDS:-$((DATA_REFRESH_HOURS * 3600))}" $((DATA_REFRESH_HOURS * 3600)) DNSGEEO_DATA_REFRESH_SECONDS)"   # seconds override: tests
+  [ "$REFRESH_SECONDS" -ge 1 ] || REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
   (
     while true; do
       sleep "$REFRESH_SECONDS"
