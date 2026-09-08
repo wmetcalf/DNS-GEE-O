@@ -1,6 +1,10 @@
 fastapi==0.115.6
 fastmcp==2.14.1
-pydantic-settings>=2.6   # fastmcp imports it at startup; not pulled in transitively
+# fastmcp 2.14.1 pins only mcp>=1.24; mcp 2.x dropped its pydantic-settings dependency while
+# fastmcp/settings.py still imports it at startup — a fresh build resolved mcp 2.2.0 and the
+# MCP server died on ImportError. Pin mcp below 2 and pydantic-settings explicitly.
+mcp<2
+pydantic-settings==2.15.0
 python-whois==0.9.5
 publicsuffixlist>=1.0.2
 redis==5.2.1

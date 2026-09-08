@@ -348,10 +348,12 @@ This repo includes a Python REST API and MCP server that wrap the CLI.
 docker compose up --build
 ```
 
-The compose mounts `./data` into the container: put your `GeoLite2-City.mmdb` and
-`GeoLite2-ASN.mmdb` there (they are licensed and never baked into the image — without them the
-API answers with empty geo/ASN and says so at startup). `DNSGEEO_MCP=0` runs the REST API
-without the MCP server; if the MCP server exits, the API keeps serving.
+The compose mounts `./data` read-only at `/geoip` as a seed: put your `GeoLite2-City.mmdb` and
+`GeoLite2-ASN.mmdb` there and the container copies them into place at start (they are licensed
+and never baked into the image; alternatively set `MAXMIND_LICENSE_KEY` for the auto-download).
+Without either, the API answers with empty geo/ASN and says so at startup. `DNSGEEO_MCP=0` runs
+the REST API without the MCP server; if the MCP server exits, the API keeps serving, and the
+container's exit status is the API's (a `docker stop` exits 0).
 
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP

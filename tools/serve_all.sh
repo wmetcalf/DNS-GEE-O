@@ -7,17 +7,26 @@ MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
 MCP_ENABLED="${DNSGEEO_MCP:-1}"
 DATA_REFRESH_HOURS="${DNSGEEO_DATA_REFRESH_HOURS:-24}"
+GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
+
+# The GeoIP databases are licensed (MaxMind) and never baked into the image. They arrive either
+# by the read-only seed mount (docker-compose mounts ./data at /geoip:ro) — copied into /app/data
+# here, so the container never writes into the host's checkout — or by the auto-download when
+# MAXMIND_LICENSE_KEY is set (data_refresh.py runs it below).
+for name in GeoLite2-City.mmdb GeoLite2-ASN.mmdb; do
+  if [ -f "$GEOIP_SEED_DIR/$name" ] && ! cmp -s "$GEOIP_SEED_DIR/$name" "/app/data/$name" 2>/dev/null; then
+    cp "$GEOIP_SEED_DIR/$name" "/app/data/$name.tmp" && mv -f "/app/data/$name.tmp" "/app/data/$name"
+    echo "seeded /app/data/$name from $GEOIP_SEED_DIR" >&2
+  fi
+done
 
 # Initial data fetch (force download of missing files)
 if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
   DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py || echo "warning: initial data refresh failed; continuing" >&2
 fi
 
-# The GeoIP databases are licensed (MaxMind) and never baked into the image: they arrive by
-# volume (docker-compose mounts ./data). Say so at startup instead of silently answering
-# with empty geo/ASN.
 for db in "${DNSGEEO_CITY_DB:-}" "${DNSGEEO_ASN_DB:-}"; do
-  [ -n "$db" ] && [ ! -f "$db" ] && echo "warning: GeoIP database not found at $db — geo/ASN enrichment will be empty (mount ./data)" >&2
+  [ -n "$db" ] && [ ! -f "$db" ] && echo "warning: GeoIP database not found at $db — geo/ASN enrichment will be empty (put the .mmdb files in ./data, or set MAXMIND_LICENSE_KEY for the auto-download)" >&2
 done
 
 python -m uvicorn tools.api_server:app --host "$API_HOST" --port "$API_PORT" &
@@ -32,6 +41,7 @@ if [ "$MCP_ENABLED" = "1" ]; then
 fi
 
 # Background data refresh loop
+REFRESH_PID=""
 if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
   (
@@ -43,13 +53,22 @@ if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_PID=$!
 fi
 
+CLEANED=""
 cleanup() {
+  [ -n "$CLEANED" ] && return 0
+  CLEANED=1
   kill "$API_PID" 2>/dev/null || true
-  [ -n "${MCP_PID:-}" ] && kill "$MCP_PID" 2>/dev/null || true
-  [ -n "${REFRESH_PID:-}" ] && kill "$REFRESH_PID" 2>/dev/null || true
+  [ -n "$MCP_PID" ] && kill "$MCP_PID" 2>/dev/null || true
+  [ -n "$REFRESH_PID" ] && kill "$REFRESH_PID" 2>/dev/null || true
 }
 
-trap cleanup INT TERM EXIT
+# A stop requested from outside (docker stop / compose down) is a CLEAN exit — 0 — so a
+# restart policy or a CI runner does not read an operator's stop as a crash. Only the API
+# dying on its own is a failure, reported with the API's own status.
+STOPPING=""
+on_signal() { STOPPING=1; cleanup; }
+trap on_signal INT TERM
+trap cleanup EXIT
 
 while kill -0 "$API_PID" 2>/dev/null; do
   if [ -n "$MCP_PID" ] && ! kill -0 "$MCP_PID" 2>/dev/null; then
@@ -59,5 +78,14 @@ while kill -0 "$API_PID" 2>/dev/null; do
   sleep 1
 done
 
+set +e
+wait "$API_PID"
+API_RC=$?
+set -e
 cleanup
+if [ -n "$STOPPING" ]; then
+  exit 0
+fi
+echo "error: REST API exited with status $API_RC" >&2
+[ "$API_RC" -ne 0 ] && exit "$API_RC"
 exit 1
