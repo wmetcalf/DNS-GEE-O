@@ -47,7 +47,7 @@ kill_tree() {  # $1 pid
     for c in /proc/[0-9]*; do
       # pure shell (no fork per entry): the ppid is the 2nd field AFTER the ")" that closes
       # the comm — a comm with spaces would break a naive field count
-      st=""; IFS= read -r st < "$c/stat" 2>/dev/null || continue   # (an entry may vanish mid-scan)
+      st=""; { IFS= read -r st < "$c/stat"; } 2>/dev/null || continue   # (an entry may vanish mid-scan; the group redirect also silences the open error)
       st="${st##*) }"; set -- "$1" $st; cp="$3"; set -- "$1"
       [ "$cp" = "$1" ] && kill_tree "${c#/proc/}"
     done
@@ -128,7 +128,12 @@ sync_image_data() {
         continue
       fi
       [ -n "$recorded" ] && [ "$have" != "$recorded" ] && continue   # the runtime changed it: volume wins
-      [ -z "$recorded" ] && continue                          # unknown provenance: never clobber
+      if [ -z "$recorded" ] && [ "$(bool_or "${DNSGEEO_IMAGE_DATA_ADOPT:-}" 0 DNSGEEO_IMAGE_DATA_ADOPT)" != 1 ]; then
+        # unknown provenance (a volume older than the manifest): never clobbered silently —
+        # say so, and say how to let the image win once
+        echo "notice: $dst differs from the image's copy and has no provenance record; keeping the volume's. Set DNSGEEO_IMAGE_DATA_ADOPT=1 for one start to take the image's version." >&2
+        continue
+      fi
     fi
     # atomic: another replica's API may be reading the file this replaces
     t="$(mktemp --suffix=.tmp "$dst.XXXXXX")" || continue
@@ -230,8 +235,11 @@ fi
 # what `restart: unless-stopped` acts on. DNSGEEO_HEALTH_PROBE=0 turns the probe off.
 HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1
 HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"; [ "$HEALTH_GRACE" -ge 0 ] 2>/dev/null || HEALTH_GRACE=300
-HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"; [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
-probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health', timeout=5)" 2>/dev/null; }
+HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"
+PROBE_TIMEOUT=$(( $(num_or "${DNSGEEO_HEALTH_DEEP_WAIT_S:-15}" 15 DNSGEEO_HEALTH_DEEP_WAIT_S) + 10 )); [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
+# /health/deep, not /health: the shallow one runs on the event loop and answers while the
+# worker pool that serves /resolve is wedged; the deep one waits for a pool thread and 503s
+probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null; }
 UP_S=0; FAILS=0
 while kill -0 "$API_PID" 2>/dev/null; do
   if [ -n "$MCP_PID" ] && ! kill -0 "$MCP_PID" 2>/dev/null; then

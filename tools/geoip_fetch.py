@@ -75,16 +75,11 @@ def download_and_extract(edition_id, license_key, dest_path):
 
 
 def needs_refresh(path, refresh_hours):
-    # A MISSING database is always fetched — that is what the startup force path
-    # (data_refresh passes refresh_hours=0) is for, and reading 0 as "never" made it a
-    # no-op at the one moment it mattered. A PRESENT database is not re-downloaded on
-    # every start: these are 68 MB, licensed and rate-limited, and the seed mount may have
-    # just supplied them. refresh_hours>0 (the background loop) ages it out.
-    if not os.path.exists(path):
-        return True
-    if refresh_hours <= 0:
-        return False
-    if not os.path.exists(path):
+    # ONE meaning for the sentinel, the same as data_refresh.needs_refresh: refresh_hours<=0
+    # is FORCE (the documented DNSGEEO_STARTUP_FORCE_REFRESH / DATA_REFRESH_HOURS=0 paths),
+    # a missing database is always fetched, a present one ages out after refresh_hours. The
+    # startup refresh is not forced by default, so a present, fresh database is kept there.
+    if refresh_hours <= 0 or not os.path.exists(path):
         return True
     try:
         mtime = os.path.getmtime(path)

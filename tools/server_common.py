@@ -34,6 +34,17 @@ def _default_whois_python() -> str:
     return os.getenv("DNSGEEO_WHOIS_PYTHON", "python3")
 
 
+def resolve_timeout() -> int:
+    """DNSGEEO_RESOLVE_TIMEOUT_S (default 120): the wall-clock cap on one dnsgeeo binary run.
+    Without it a child wedged on a resolver or a whois server held its worker thread forever,
+    and 40 of those left every sync endpoint hanging while /health still said ok."""
+    raw = os.environ.get("DNSGEEO_RESOLVE_TIMEOUT_S", "").strip()
+    try:
+        return max(1, int(raw)) if raw else 120
+    except ValueError:
+        return 120
+
+
 def run_dnsgeeo(
     domains: List[str],
     dns: Optional[str] = None,
@@ -111,7 +122,7 @@ def run_dnsgeeo(
         env["DNSGEEO_WHOIS_REDIS_URL"] = whois_redis_url
 
     try:
-        output = subprocess.check_output(args, env=env)
+        output = subprocess.check_output(args, env=env, timeout=resolve_timeout())
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
         raise RuntimeError(f"dnsgeeo failed: {stderr.strip() or exc}") from exc
@@ -139,7 +150,7 @@ def run_dnsgeeo_psl_private_list(
         args += ["--whois-timeout-ms", str(whois_timeout_ms)]
 
     try:
-        output = subprocess.check_output(args, env=os.environ.copy())
+        output = subprocess.check_output(args, env=os.environ.copy(), timeout=resolve_timeout())
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
         raise RuntimeError(f"dnsgeeo failed: {stderr.strip() or exc}") from exc

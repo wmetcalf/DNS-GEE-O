@@ -363,8 +363,26 @@ def refresh_geoip(refresh_hours):
 
             env = os.environ.copy()
             env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours)
-            subprocess.run([sys.executable, geoip_script], env=env,
-                           timeout=download_timeout() * 3)
+            # its OWN total budget (two ~70 MB archives + extraction), not a multiple of the
+            # per-download socket timeout; on expiry TERM first so the child's handler removes
+            # its temporaries, KILL only if it ignores that
+            raw = os.environ.get("DNSGEEO_GEOIP_TOTAL_TIMEOUT_S", "").strip()
+            try:
+                budget = int(raw) if raw else 1800
+            except ValueError:
+                log(f"warning: DNSGEEO_GEOIP_TOTAL_TIMEOUT_S={raw!r} is not a number of seconds; using 1800")
+                budget = 1800
+            proc = subprocess.Popen([sys.executable, geoip_script], env=env)
+            try:
+                proc.wait(timeout=budget)
+            except subprocess.TimeoutExpired:
+                log(f"GeoIP refresh exceeded {budget}s; terminating it")
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
     except Exception as exc:
         log(f"GeoIP refresh failed: {exc}")
 

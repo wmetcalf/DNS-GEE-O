@@ -1,7 +1,9 @@
+import asyncio
 import os
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException
+import anyio
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 try:
@@ -34,6 +36,25 @@ async def health() -> Dict[str, Any]:
     # occupies while it blocks in the dnsgeeo binary, so under a burst of resolves the
     # probe would time out and measure LOAD, not liveness — and serve_all.sh restarts the
     # container on three failed probes. On the event loop it answers whatever the pool is doing.
+    return {"status": "ok"}
+
+
+@app.get("/health/deep")
+async def health_deep(response: Response) -> Dict[str, Any]:
+    """Liveness that touches what actually serves users: the worker-thread pool the sync
+    endpoints run on. A trivial job must get a thread within DNSGEEO_HEALTH_DEEP_WAIT_S
+    (default 15; the resolve timeout frees a slot every few seconds under mere load), else
+    the pool is wedged and this answers 503 — the signal serve_all.sh's probe restarts on."""
+    raw = os.environ.get("DNSGEEO_HEALTH_DEEP_WAIT_S", "").strip()
+    try:
+        wait = max(1, int(raw)) if raw else 15
+    except ValueError:
+        wait = 15
+    try:
+        await asyncio.wait_for(anyio.to_thread.run_sync(lambda: True), timeout=wait)
+    except asyncio.TimeoutError:
+        response.status_code = 503
+        return {"status": "wedged", "detail": f"no worker thread within {wait}s"}
     return {"status": "ok"}
 
 
