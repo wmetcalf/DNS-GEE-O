@@ -40,17 +40,23 @@ class RunBinaryTests(unittest.TestCase):
             gpid = os.path.join(d, "gpid")
             stub = os.path.join(d, "stub.sh")
             with open(stub, "w") as f:
-                f.write('#!/bin/sh\nsh -c "sleep 30" &\necho $! > %s\nsleep 30\n' % gpid)
-            os.chmod(stub, 0o755)
+                f.write('sh -c "sleep 30" &\necho $! > %s\nsleep 30\n' % gpid)
             with patch.dict(os.environ, {"DNSGEEO_RESOLVE_TIMEOUT_S": "1"}):
                 t = time.time()
                 with self.assertRaises(server_common.ResolveTimeout):
-                    server_common._run_binary([stub], os.environ.copy())
+                    server_common._run_binary(["/bin/sh", stub], os.environ.copy())   # via sh: $TMPDIR may be noexec
             self.assertLess(time.time() - t, 5)
             time.sleep(0.3)
             with open(gpid) as f:
                 grandchild = f.read().strip()
-            self.assertFalse(os.path.exists("/proc/" + grandchild), "the helper grandchild survived the timeout")
+            # dead = gone, or a zombie nobody reaped yet (running as PID 1, e.g. in a container,
+            # the reparented grandchild stays in /proc with state Z until init reaps it)
+            try:
+                with open("/proc/%s/stat" % grandchild) as f:
+                    state = f.read().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                state = "gone"
+            self.assertIn(state, ("gone", "Z", "X"), "the helper grandchild survived the timeout (state %s)" % state)
             self.assertEqual(server_common.oldest_inflight_age(), 0.0)
 
     def test_nonzero_exit_is_a_called_process_error(self):
