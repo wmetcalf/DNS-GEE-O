@@ -15,6 +15,11 @@ services:
       DNSGEEO_TRANCO_TIER: "1m"
       DNSGEEO_WHOIS_REDIS_URL: redis://redis:6379/0
       DNSGEEO_WHOIS_CACHE_TTL_HOURS: "48"
+    # The GeoLite2 databases (data/*.mmdb) are licensed and gitignored — the image never
+    # carries them. Mount the data directory so the API finds them (and so the signal
+    # lists the refresh loop downloads persist across container recreation).
+    volumes:
+      - ./data:/app/data
     depends_on:
       - redis
   redis:

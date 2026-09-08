@@ -1,5 +1,6 @@
 fastapi==0.115.6
 fastmcp==2.14.1
+pydantic-settings>=2.6   # fastmcp imports it at startup; not pulled in transitively
 python-whois==0.9.5
 publicsuffixlist>=1.0.2
 redis==5.2.1
