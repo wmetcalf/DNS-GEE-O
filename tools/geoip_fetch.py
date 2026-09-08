@@ -63,10 +63,14 @@ def download_and_extract(edition_id, license_key, dest_path):
         # distinguisher: each container's PID namespace hands out the same numbers
         fd, tmp_out = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp",
                                        dir=os.path.dirname(dest_path) or ".")
-        with open(mmdb_path, "rb") as src, os.fdopen(fd, "wb") as dst:
-            dst.write(src.read())
-        os.chmod(tmp_out, 0o644)   # mkstemp is 0600; keep the database world-readable like before
-        os.replace(tmp_out, dest_path)
+        try:
+            with open(mmdb_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+                dst.write(src.read())
+            os.chmod(tmp_out, 0o644)   # mkstemp is 0600; keep the database world-readable like before
+            os.replace(tmp_out, dest_path)
+        finally:
+            if os.path.exists(tmp_out):   # any failure, SIGTERM included: no temp left on the volume
+                os.remove(tmp_out)
         log(f"Wrote {dest_path}")
 
 
@@ -120,4 +124,9 @@ def main():
 
 
 if __name__ == "__main__":
+    import signal
+
+    def _term(*_):   # SIGTERM as an exception so the finally blocks remove temporaries
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, _term)
     raise SystemExit(main())

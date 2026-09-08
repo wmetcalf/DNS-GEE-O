@@ -354,8 +354,11 @@ and never baked into the image; alternatively set `MAXMIND_LICENSE_KEY` for the 
 Without either, the API answers with empty geo/ASN and says so at startup. The databases and the
 refreshed signal lists live in the `dnsgeeo-data` named volume (`/app/data`), so they survive
 `docker compose up --build` and are fetched once — the `-lb` compose shares that one volume across
-its four replicas, and their startup refreshes take turns on a lock in it, so a cold start downloads the
-GeoLite2 databases once, not four times. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
+its four replicas, and every refresh — the startup one and the daily one — takes turns on a lock in it, so
+the GeoLite2 databases are downloaded once per refresh, not four times. Files the image ships in `data/`
+(the hand-maintained `afraid_public_domains.txt`) are synced into the volume at start the way a package
+manager treats a config file: a file the runtime never changed follows a rebuilt image, a file the refresh
+rewrote is the volume's. Leftover download temporaries older than an hour are swept at start. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
 than 1/true/yes/on or 0/false/no/off is logged and treated as off); if the MCP server exits, the
 API keeps serving. A `docker stop` exits 0 at any point, including during the startup refresh;
 the API ending on its own exits the container non-zero (its own status, or 1), and an API that
@@ -365,7 +368,8 @@ way, so `restart: unless-stopped` brings back a fresh one in both cases.
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
 - `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-download timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
-- `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default 1 / 300 / 30 / 3) - the container's own liveness probe of `/health`
+- `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the container's own liveness probe of `/health`; booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
+- `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica waits for another's refresh before serving with the data the volume already has
 - `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48)
 - `DNSGEEO_CITY_DB` / `DNSGEEO_ASN_DB` (override DB paths in container)
 - `DNSGEEO_WHOIS_TOOL` / `DNSGEEO_WHOIS_PYTHON` (override WHOIS helper paths)

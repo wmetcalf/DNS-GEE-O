@@ -55,9 +55,12 @@ def download_url(url, dest_path):
         return True
     except Exception as exc:
         log(f"Download failed ({url}): {exc}")
+        return False
+    finally:
+        # also on SystemExit (the SIGTERM handler below): a temp on the persistent volume
+        # that nothing sweeps is the cost of skipping this
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
-        return False
 
 
 def refresh_lolfsaas(dest_path, refresh_hours):
@@ -394,4 +397,10 @@ def main():
 
 
 if __name__ == "__main__":
+    import signal
+    # a docker stop reaches this child as SIGTERM; as an exception it runs the finally blocks
+    # that remove half-written temporaries instead of leaving them on the volume
+    def _term(*_):
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, _term)
     raise SystemExit(main())

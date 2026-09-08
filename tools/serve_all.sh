@@ -5,13 +5,20 @@ API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
 API_PORT="${DNSGEEO_API_PORT:-8080}"
 MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
-# DNSGEEO_MCP: 1/true/yes/on enable (the default); anything else disables — the compose uses
-# "true" for its other flags, so "true" must mean on here too.
-case "$(echo "${DNSGEEO_MCP:-1}" | tr 'A-Z' 'a-z')" in
-  1|true|yes|on) MCP_ENABLED=1; echo "MCP server: enabled (DNSGEEO_MCP=${DNSGEEO_MCP:-1})" >&2 ;;
-  0|false|no|off) MCP_ENABLED=0; echo "MCP server: disabled (DNSGEEO_MCP=$DNSGEEO_MCP)" >&2 ;;
-  *) MCP_ENABLED=0; echo "warning: DNSGEEO_MCP=\"$DNSGEEO_MCP\" is not one of 1/true/yes/on or 0/false/no/off; MCP server DISABLED" >&2 ;;
-esac
+# ONE boolean parser for every switch: 1/true/yes/on and 0/false/no/off (any case) — the
+# compose spells its flags "true", so "true" must mean on everywhere; an unrecognised
+# spelling is logged and takes the default rather than silently meaning off.
+bool_or() {  # $1 value, $2 default (1/0), $3 name -> prints 1 or 0
+  case "$(echo "$1" | tr 'A-Z' 'a-z')" in
+    1|true|yes|on) echo 1 ;;
+    0|false|no|off) echo 0 ;;
+    '') echo "$2" ;;
+    *) echo "warning: $3=\"$1\" is not one of 1/true/yes/on or 0/false/no/off; using default $2" >&2; echo "$2" ;;
+  esac
+}
+MCP_ENABLED="$(bool_or "${DNSGEEO_MCP:-}" 1 DNSGEEO_MCP)"
+[ "$MCP_ENABLED" = 1 ] && echo "MCP server: enabled (DNSGEEO_MCP=${DNSGEEO_MCP:-unset})" >&2 || echo "MCP server: disabled (DNSGEEO_MCP=${DNSGEEO_MCP:-unset})" >&2
+HEALTH_PROBE_ENABLED="$(bool_or "${DNSGEEO_HEALTH_PROBE:-}" 1 DNSGEEO_HEALTH_PROBE)"
 DATA_REFRESH_HOURS="${DNSGEEO_DATA_REFRESH_HOURS:-24}"
 GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 
@@ -70,18 +77,60 @@ seed_db() {
 seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"
 seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"
 
+# /app/data is a VOLUME, so it shadows the image's own /app/data forever after the first `up`:
+# a hand-maintained file such as afraid_public_domains.txt, committed and rebuilt into the
+# image, would never reach a running stack. The image keeps a second copy at /app/data-image
+# and this syncs it the way a package manager treats a config file: a file the runtime never
+# changed (its hash still matches what the image last provided) follows the new image; a file
+# the refresh rewrote (lolfsaas.json, the PSL) is the volume's and is left alone.
+DATA_DIR="${DNSGEEO_DATA_DIR:-/app/data}"
+IMAGE_DATA="${DNSGEEO_IMAGE_DATA_DIR:-/app/data-image}"
+sync_image_data() {
+  [ -d "$IMAGE_DATA" ] || return 0
+  mkdir -p "$DATA_DIR" 2>/dev/null || return 0
+  manifest="$DATA_DIR/.image-manifest"; touch "$manifest" 2>/dev/null || return 0
+  for src in "$IMAGE_DATA"/*; do
+    [ -f "$src" ] || continue
+    n="$(basename "$src")"; dst="$DATA_DIR/$n"
+    new="$(sha256sum < "$src" | cut -d' ' -f1)"
+    recorded="$(grep " $n\$" "$manifest" | tail -1 | cut -d' ' -f1)"
+    if [ -f "$dst" ]; then
+      have="$(sha256sum < "$dst" | cut -d' ' -f1)"
+      [ "$have" = "$new" ] && continue                        # already the image's version
+      [ -n "$recorded" ] && [ "$have" != "$recorded" ] && continue   # the runtime changed it: volume wins
+      [ -z "$recorded" ] && continue                          # unknown provenance: never clobber
+    fi
+    if cp -p "$src" "$dst"; then
+      { grep -v " $n\$" "$manifest" || true; } > "$manifest.new"; echo "$new $n" >> "$manifest.new"; mv -f "$manifest.new" "$manifest"   # (grep's "no lines" status must not trip set -e)
+      echo "synced $n from the image" >&2
+    fi
+  done
+}
+sync_image_data
+# temporaries a SIGKILLed refresh left behind (a docker stop mid-download, a timeout) are
+# random-named and on the persistent volume now; nothing else would ever reclaim them
+find "$DATA_DIR" -maxdepth 1 -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
+
+# ONE replica at a time on the shared /app/data (flock on the volume) for EVERY refresh, the
+# startup one and the daily one alike: the others wait, then find fresh data present and skip,
+# instead of four replicas each pulling both GeoLite2 editions on one MaxMind key. The wait
+# is generous — a full refresh on a slow network is a dozen downloads at their own timeouts —
+# and a replica that still times out serves with what the volume has and says so.
+REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
+LOCK_WAIT="${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}"
+locked_refresh() {  # runs data_refresh.py under the lock; args pass through
+  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
+    flock -w "$LOCK_WAIT" "$REFRESH_LOCK" python /app/tools/data_refresh.py "$@" || {
+      rc=$?; [ "$rc" -eq 1 ] && echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2; return "$rc"; }
+  else
+    python /app/tools/data_refresh.py "$@"
+  fi
+}
+
 # Initial data fetch: the signal lists are refreshed, a MISSING GeoIP database is downloaded
 # (MAXMIND_LICENSE_KEY); a present one is left alone until the background loop ages it out
 if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
-  # ONE replica at a time on the shared /app/data (flock on the volume): the others wait,
-  # then find the GeoIP databases present and skip their download instead of four replicas
-  # each pulling both editions on one MaxMind key at a cold start
-  REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-/app/data/.refresh.lock}"
-  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
-    DNSGEEO_DATA_FORCE_REFRESH=1 flock -w 1800 "$REFRESH_LOCK" python /app/tools/data_refresh.py &
-  else
-    DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py &
-  fi
+  DNSGEEO_DATA_FORCE_REFRESH=1 locked_refresh &
   INIT_PID=$!
   wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
   INIT_PID=""
@@ -103,11 +152,11 @@ fi
 
 # Background data refresh loop
 if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
-  REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
+  REFRESH_SECONDS="${DNSGEEO_DATA_REFRESH_SECONDS:-$((DATA_REFRESH_HOURS * 3600))}"   # seconds override: tests
   (
     while true; do
       sleep "$REFRESH_SECONDS"
-      python /app/tools/data_refresh.py 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
+      locked_refresh 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
     done
   ) &
   REFRESH_PID=$!
@@ -134,7 +183,7 @@ while kill -0 "$API_PID" 2>/dev/null; do
   fi
   sleep 1
   UP_S=$((UP_S + 1))
-  if [ "${DNSGEEO_HEALTH_PROBE:-1}" = "1" ] && [ "$UP_S" -ge "$HEALTH_GRACE" ] && [ $((UP_S % HEALTH_INTERVAL)) -eq 0 ]; then
+  if [ "$HEALTH_PROBE_ENABLED" = "1" ] && [ "$UP_S" -ge "$HEALTH_GRACE" ] && [ $((UP_S % HEALTH_INTERVAL)) -eq 0 ]; then
     if probe; then
       FAILS=0
     else
