@@ -64,7 +64,7 @@ def download_and_extract(edition_id, license_key, dest_path):
         fd, tmp_out = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp",
                                        dir=os.path.dirname(dest_path) or ".")
         try:
-            with open(mmdb_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            with os.fdopen(fd, "wb") as dst, open(mmdb_path, "rb") as src:   # own the fd before anything can raise
                 dst.write(src.read())
             os.chmod(tmp_out, 0o644)   # mkstemp is 0600; keep the database world-readable like before
             os.replace(tmp_out, dest_path)

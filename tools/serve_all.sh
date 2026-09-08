@@ -67,7 +67,19 @@ cleanup() {
 # exits 0 without being asked to still exits this container 1, so `restart: unless-stopped`
 # brings it back instead of leaving a dead container that looks like a clean stop.
 STOPPING=""
-on_signal() { STOPPING=1; cleanup; [ -n "$API_PID" ] || exit 0; }
+# A stop must let uvicorn DRAIN: it finishes in-flight requests on TERM, and those requests are
+# blocked in dnsgeeo binaries that are uvicorn's children — so the API gets a plain TERM (not a
+# tree kill, which would shoot the binaries first and turn every in-flight resolve into a 500),
+# the helpers get the tree kill, and the bounded drain below ends whatever is left.
+on_signal() {
+  STOPPING=1
+  if [ -n "$API_PID" ]; then
+    kill "$API_PID" 2>/dev/null || true
+    for p in "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "${PROBE_PID:-}"; do kill_tree "$p"; done
+  else
+    cleanup; exit 0
+  fi
+}
 trap on_signal INT TERM
 trap cleanup EXIT
 
@@ -193,7 +205,7 @@ fi
 # what the volume already holds fresh is kept — that is what makes the named volume "fetched
 # once" across restarts (a forced refresh here pulled ~57 MB of lists on every start of every
 # replica). DNSGEEO_STARTUP_FORCE_REFRESH=1 restores the unconditional re-download.
-if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
+if [ "$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)" != "1" ]; then
   DNSGEEO_DATA_FORCE_REFRESH="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)" locked_refresh &
   INIT_PID=$!
   wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
@@ -287,7 +299,7 @@ if [ -n "$STOPPING" ]; then
   while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
   if kill -0 "$API_PID" 2>/dev/null; then
     echo "stop: API still draining after ${STOP_GRACE}s; ending it" >&2
-    kill -9 "$API_PID" 2>/dev/null || true
+    kill_tree "$API_PID"; sleep 1; kill -9 "$API_PID" 2>/dev/null || true
   fi
 fi
 wait "$API_PID"

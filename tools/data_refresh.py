@@ -48,7 +48,9 @@ def download_url(url, dest_path):
         fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp",
                                         dir=os.path.dirname(dest_path) or ".")
         req = urllib.request.Request(url, headers={"User-Agent": "dnsgeeo/1.0"})
-        with urllib.request.urlopen(req, timeout=download_timeout()) as response, os.fdopen(fd, "wb") as out:
+        # own the descriptor FIRST: if urlopen raised before os.fdopen ran, the fd was leaked
+        # (the temp unlinked but pinned as "(deleted)") once per failed download
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=download_timeout()) as response:
             out.write(response.read())
         os.chmod(tmp_path, 0o644)   # mkstemp is 0600; keep the file world-readable like before
         os.replace(tmp_path, dest_path)
