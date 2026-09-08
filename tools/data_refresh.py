@@ -370,7 +370,12 @@ def refresh_geoip(refresh_hours):
 
 
 def main():
-    refresh_hours = int(os.environ.get("DNSGEEO_DATA_REFRESH_HOURS", "24") or "24")
+    raw = os.environ.get("DNSGEEO_DATA_REFRESH_HOURS", "").strip()
+    try:
+        refresh_hours = int(raw) if raw else 24
+    except ValueError:   # the shell sanitised its own copy; be as tolerant with the environment's
+        log(f"warning: DNSGEEO_DATA_REFRESH_HOURS={raw!r} is not a whole number of hours; using 24")
+        refresh_hours = 24
     force = os.environ.get("DNSGEEO_DATA_FORCE_REFRESH", "0") == "1"
 
     lolfsaas_path = os.environ.get("DNSGEEO_LOLFSAAS_DB", "/app/data/lolfsaas.json")

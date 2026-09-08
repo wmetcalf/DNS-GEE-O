@@ -23,8 +23,10 @@ HEALTH_PROBE_ENABLED="$(bool_or "${DNSGEEO_HEALTH_PROBE:-}" 1 DNSGEEO_HEALTH_PRO
 # this shell — PID 1 — so each falls back to its default with a warning
 num_or() {  # digits only, and leading zeros stripped: dash reads "08"/"010" in $((...)) as OCTAL (fatal, or silently wrong)
   case "$1" in ''|*[!0-9]*) echo "warning: $3=\"$1\" is not a whole number; using $2" >&2; echo "$2" ;;
-    *) v="$(echo "$1" | sed 's/^0*//')"; echo "${v:-0}" ;; esac; }
+    *) v="$(echo "$1" | sed 's/^0*//')"; v="${v:-0}"
+       if [ "${#v}" -gt 9 ]; then echo "warning: $3=\"$1\" is too large; using $2" >&2; echo "$2"; else echo "$v"; fi ;; esac; }
 DATA_REFRESH_HOURS="$(num_or "${DNSGEEO_DATA_REFRESH_HOURS:-24}" 24 DNSGEEO_DATA_REFRESH_HOURS)"
+export DNSGEEO_DATA_REFRESH_HOURS="$DATA_REFRESH_HOURS"   # the python child reads the ENVIRONMENT: hand it the sanitised value
 GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 
 # SIGNALS FIRST. This script is PID 1 in the container, and PID 1 IGNORES a signal it has no
@@ -151,8 +153,8 @@ LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py its
 # temporaries a SIGKILLed writer left behind (a timeout, an abrupt stop) are random-named and
 # on the persistent volume now; nothing else would ever reclaim them. EVERY writer — the python
 # downloads and the shell copies above — names its temp <file>.<random>.tmp so one sweep covers all
-find "$DATA_DIR" -maxdepth 1 -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
-find "$DATA_DIR" -maxdepth 1 -name '.*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
+# (recursive: 13 of the 15 downloads land under $DATA_DIR/sublime, the two largest among them)
+find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
 
 # ONE replica at a time on the shared /app/data (flock on the volume) for EVERY refresh, the
 # startup one and the daily one alike: the others wait, then find fresh data present and skip,
@@ -182,10 +184,12 @@ else
   sync_image_data
 fi
 
-# Initial data fetch: the signal lists are refreshed, a MISSING GeoIP database is downloaded
-# (MAXMIND_LICENSE_KEY); a present one is left alone until the background loop ages it out
+# Initial data fetch: whatever is MISSING or older than DNSGEEO_DATA_REFRESH_HOURS is fetched;
+# what the volume already holds fresh is kept — that is what makes the named volume "fetched
+# once" across restarts (a forced refresh here pulled ~57 MB of lists on every start of every
+# replica). DNSGEEO_STARTUP_FORCE_REFRESH=1 restores the unconditional re-download.
 if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
-  DNSGEEO_DATA_FORCE_REFRESH=1 locked_refresh &
+  DNSGEEO_DATA_FORCE_REFRESH="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)" locked_refresh &
   INIT_PID=$!
   wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
   INIT_PID=""
@@ -225,7 +229,7 @@ fi
 # consecutive failed probes (HEALTH_INTERVAL apart) end the API and exit non-zero, which IS
 # what `restart: unless-stopped` acts on. DNSGEEO_HEALTH_PROBE=0 turns the probe off.
 HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1
-HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"
+HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"; [ "$HEALTH_GRACE" -ge 0 ] 2>/dev/null || HEALTH_GRACE=300
 HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"; [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
 probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health', timeout=5)" 2>/dev/null; }
 UP_S=0; FAILS=0

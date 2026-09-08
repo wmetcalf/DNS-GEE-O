@@ -29,7 +29,11 @@ app = FastAPI(title="DNS-GEE-O API", version="1.0.0")
 
 
 @app.get("/health")
-def health() -> Dict[str, Any]:
+async def health() -> Dict[str, Any]:
+    # async on purpose: a sync `def` runs in the shared worker-thread pool that /resolve
+    # occupies while it blocks in the dnsgeeo binary, so under a burst of resolves the
+    # probe would time out and measure LOAD, not liveness — and serve_all.sh restarts the
+    # container on three failed probes. On the event loop it answers whatever the pool is doing.
     return {"status": "ok"}
 
 
