@@ -399,7 +399,10 @@ def main():
     lolfsaas_path = os.environ.get("DNSGEEO_LOLFSAAS_DB", "/app/data/lolfsaas.json")
     psl_path = os.environ.get("DNSGEEO_PSL_PATH", "/app/data/public_suffix_list.dat")
 
-    effective_hours = 0 if force else refresh_hours
+    # DNSGEEO_DATA_REFRESH_HOURS=0 is the operator's "no periodic refresh" switch, NOT force:
+    # without the force flag it means fetch only what is MISSING (a huge age keeps every
+    # present file; needs_refresh still returns True for an absent one)
+    effective_hours = 0 if force else (refresh_hours if refresh_hours > 0 else 10**9)
 
     refresh_geoip(effective_hours)
     refresh_lolfsaas(lolfsaas_path, effective_hours)

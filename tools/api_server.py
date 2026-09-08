@@ -1,15 +1,15 @@
-import asyncio
 import os
 from typing import Any, Dict, List, Optional
 
-import anyio
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 try:
-    from tools.server_common import run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from tools import server_common
+    from tools.server_common import ResolveTimeout, run_dnsgeeo, run_dnsgeeo_psl_private_list
 except ImportError:
-    from server_common import run_dnsgeeo, run_dnsgeeo_psl_private_list
+    import server_common
+    from server_common import ResolveTimeout, run_dnsgeeo, run_dnsgeeo_psl_private_list
 
 
 class ResolveRequest(BaseModel):
@@ -41,21 +41,26 @@ async def health() -> Dict[str, Any]:
 
 @app.get("/health/deep")
 async def health_deep(response: Response) -> Dict[str, Any]:
-    """Liveness that touches what actually serves users: the worker-thread pool the sync
-    endpoints run on. A trivial job must get a thread within DNSGEEO_HEALTH_DEEP_WAIT_S
-    (default 15; the resolve timeout frees a slot every few seconds under mere load), else
-    the pool is wedged and this answers 503 — the signal serve_all.sh's probe restarts on."""
-    raw = os.environ.get("DNSGEEO_HEALTH_DEEP_WAIT_S", "").strip()
+    """Liveness that tells a WEDGE from mere load. Every binary run is capped at
+    DNSGEEO_RESOLVE_TIMEOUT_S and killed as a process group on expiry, so a job still in flight
+    DNSGEEO_HEALTH_WEDGE_GRACE_S (default 30) beyond that cap means the mechanism that frees
+    worker threads has failed — that, and only that, is 503. A saturated pool whose jobs are
+    all younger than the cap is healthy and answers 200 with the counts. (Waiting for a free
+    pool thread here could not make that distinction: anyio's limiter is FIFO and a legal job
+    holds a slot for the whole cap.)"""
+    raw = os.environ.get("DNSGEEO_HEALTH_WEDGE_GRACE_S", "").strip()
     try:
-        wait = max(1, int(raw)) if raw else 15
+        grace = max(0, int(raw)) if raw else 30
     except ValueError:
-        wait = 15
-    try:
-        await asyncio.wait_for(anyio.to_thread.run_sync(lambda: True), timeout=wait)
-    except asyncio.TimeoutError:
+        grace = 30
+    age = server_common.oldest_inflight_age()
+    limit = server_common.resolve_timeout() + grace
+    body: Dict[str, Any] = {"status": "ok", "oldest_inflight_s": round(age, 1), "wedge_after_s": limit}
+    if age > limit:
         response.status_code = 503
-        return {"status": "wedged", "detail": f"no worker thread within {wait}s"}
-    return {"status": "ok"}
+        body["status"] = "wedged"
+        body["detail"] = f"a resolve has been in flight {age:.0f}s, past its {server_common.resolve_timeout()}s timeout"
+    return body
 
 
 @app.post("/resolve")
@@ -75,6 +80,8 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
             doh=req.doh,
             signals=req.signals,
         )
+    except ResolveTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -85,6 +92,8 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
 def psl_private_list() -> Dict[str, Any]:
     try:
         entries = run_dnsgeeo_psl_private_list()
+    except ResolveTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {"results": entries}

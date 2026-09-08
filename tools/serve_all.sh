@@ -236,9 +236,10 @@ fi
 HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1
 HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"; [ "$HEALTH_GRACE" -ge 0 ] 2>/dev/null || HEALTH_GRACE=300
 HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"
-PROBE_TIMEOUT=$(( $(num_or "${DNSGEEO_HEALTH_DEEP_WAIT_S:-15}" 15 DNSGEEO_HEALTH_DEEP_WAIT_S) + 10 )); [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
-# /health/deep, not /health: the shallow one runs on the event loop and answers while the
-# worker pool that serves /resolve is wedged; the deep one waits for a pool thread and 503s
+PROBE_TIMEOUT=10   # /health/deep answers from bookkeeping on the event loop; it never waits for a pool thread; [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
+# /health/deep, not /health: the shallow one says ok whatever the worker pool is doing; the deep
+# one is 503 only when a resolve has been in flight past its own timeout (a real wedge), and
+# 200 under mere saturation — so a load spike is never turned into a restart
 probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null; }
 UP_S=0; FAILS=0
 while kill -0 "$API_PID" 2>/dev/null; do
@@ -247,6 +248,7 @@ while kill -0 "$API_PID" 2>/dev/null; do
     MCP_PID=""
   fi
   sleep 1
+  [ -n "$STOPPING" ] && break   # an operator stop: the API is draining, not wedged — never the probe path
   UP_S=$((UP_S + 1))
   if [ "$HEALTH_PROBE_ENABLED" = "1" ] && [ "$UP_S" -ge "$HEALTH_GRACE" ] && [ $((UP_S % HEALTH_INTERVAL)) -eq 0 ]; then
     if probe; then
@@ -267,6 +269,19 @@ while kill -0 "$API_PID" 2>/dev/null; do
 done
 
 set +e
+if [ -n "$STOPPING" ]; then
+  # uvicorn drains in-flight requests on TERM (a /resolve may hold a worker for up to
+  # DNSGEEO_RESOLVE_TIMEOUT_S); docker's stop timeout is 10 s by default and expiring it is a
+  # SIGKILL of this whole container, exit 137. Give the drain a bounded grace, then end it
+  # ourselves so the stop is still the clean 0 it is documented to be.
+  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-5}" 5 DNSGEEO_STOP_GRACE_S)"
+  i=0
+  while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+  if kill -0 "$API_PID" 2>/dev/null; then
+    echo "stop: API still draining after ${STOP_GRACE}s; ending it" >&2
+    kill -9 "$API_PID" 2>/dev/null || true
+  fi
+fi
 wait "$API_PID"
 API_RC=$?
 set -e

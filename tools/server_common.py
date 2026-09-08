@@ -1,6 +1,9 @@
 import json
 import os
 import subprocess
+import time
+import threading
+import signal
 from typing import Any, Dict, List, Optional
 
 
@@ -32,6 +35,50 @@ def _default_whois_tool() -> str:
 
 def _default_whois_python() -> str:
     return os.getenv("DNSGEEO_WHOIS_PYTHON", "python3")
+
+
+class ResolveTimeout(RuntimeError):
+    """The dnsgeeo binary exceeded DNSGEEO_RESOLVE_TIMEOUT_S; its whole process group was killed."""
+
+
+_INFLIGHT: Dict[int, float] = {}
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def oldest_inflight_age() -> float:
+    """Seconds the longest-running binary invocation has been in flight (0 when idle). The
+    liveness probe judges a WEDGE by this — a job still running well past resolve_timeout()
+    means the timeout mechanism itself failed — never by whether a pool thread is free, which
+    a merely saturated pool cannot offer either."""
+    now = time.monotonic()
+    with _INFLIGHT_LOCK:
+        return max((now - t for t in _INFLIGHT.values()), default=0.0)
+
+
+def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
+    """Run the dnsgeeo binary in its OWN process group with the resolve timeout: on expiry the
+    whole group is killed — the binary's whois/RDAP helper children included, which a plain
+    check_output timeout left orphaned and still working — and ResolveTimeout is raised."""
+    key = threading.get_ident()
+    with _INFLIGHT_LOCK:
+        _INFLIGHT[key] = time.monotonic()
+    try:
+        proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=resolve_timeout())
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise ResolveTimeout(f"dnsgeeo did not finish within {resolve_timeout()}s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, args, output=out, stderr=err)
+        return out
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.pop(key, None)
 
 
 def resolve_timeout() -> int:
@@ -122,7 +169,7 @@ def run_dnsgeeo(
         env["DNSGEEO_WHOIS_REDIS_URL"] = whois_redis_url
 
     try:
-        output = subprocess.check_output(args, env=env, timeout=resolve_timeout())
+        output = _run_binary(args, env)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
         raise RuntimeError(f"dnsgeeo failed: {stderr.strip() or exc}") from exc
@@ -150,7 +197,7 @@ def run_dnsgeeo_psl_private_list(
         args += ["--whois-timeout-ms", str(whois_timeout_ms)]
 
     try:
-        output = subprocess.check_output(args, env=os.environ.copy(), timeout=resolve_timeout())
+        output = _run_binary(args, os.environ.copy())
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
         raise RuntimeError(f"dnsgeeo failed: {stderr.strip() or exc}") from exc

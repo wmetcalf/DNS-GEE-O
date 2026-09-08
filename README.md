@@ -361,17 +361,18 @@ manager treats a config file: a file the runtime never changed follows a rebuilt
 rewrote is the volume's. Leftover download temporaries older than an hour are swept at start. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
 than 1/true/yes/on or 0/false/no/off is logged and treated as off); if the MCP server exits, the
 API keeps serving. A `docker stop` exits 0 at any point, including during the startup refresh;
-the API ending on its own exits the container non-zero (its own status, or 1), and an API whose
-worker pool stops taking work (`/health/deep`, three probes 30 s apart, after a 5-minute grace) is ended the same
+the API ending on its own exits the container non-zero (its own status, or 1), and an API with a
+resolve stuck past its own timeout (`/health/deep`, three probes 30 s apart, after a 5-minute grace) is ended the same
 way, so `restart: unless-stopped` brings back a fresh one in both cases.
 
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
 - `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-download timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
 - `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the container's own liveness probe of `/health`; booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
+- `DNSGEEO_STOP_GRACE_S` (default 5) - how long a `docker stop` lets in-flight requests drain before the API is ended, so the stop finishes inside docker's own timeout
 - `DNSGEEO_RESOLVE_TIMEOUT_S` (default 120) - wall-clock cap on one dnsgeeo binary run behind `/resolve`
 - `DNSGEEO_GEOIP_TOTAL_TIMEOUT_S` (default 1800) - total budget for one GeoLite2 refresh (both editions)
-- `DNSGEEO_HEALTH_DEEP_WAIT_S` (default 15) - how long `/health/deep` (what the container's own probe uses) waits for a worker thread before answering 503
+- `DNSGEEO_HEALTH_WEDGE_GRACE_S` (default 30) - `/health/deep` (what the container's own probe uses) answers 503 only when a resolve has been in flight this long PAST `DNSGEEO_RESOLVE_TIMEOUT_S`; a merely saturated pool is 200
 - `DNSGEEO_IMAGE_DATA_ADOPT` (default false) - for one start, let the image's copy replace a volume file that has no provenance record
 - `DNSGEEO_STARTUP_FORCE_REFRESH` (default false) - re-download every list at container start even when the volume's copies are fresh
 - `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica waits for another's refresh before serving with the data the volume already has
