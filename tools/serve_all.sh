@@ -57,7 +57,7 @@ kill_tree() {  # $1 pid
 cleanup() {
   [ -n "$CLEANED" ] && return 0
   CLEANED=1
-  for p in "$API_PID" "$MCP_PID" "$REFRESH_PID" "$INIT_PID"; do
+  for p in "$API_PID" "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "${PROBE_PID:-}"; do
     kill_tree "$p"
   done
 }
@@ -236,11 +236,19 @@ fi
 HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1
 HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"; [ "$HEALTH_GRACE" -ge 0 ] 2>/dev/null || HEALTH_GRACE=300
 HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"
-PROBE_TIMEOUT=10   # /health/deep answers from bookkeeping on the event loop; it never waits for a pool thread; [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
+[ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
+PROBE_TIMEOUT=5   # /health/deep answers from bookkeeping on the event loop; it never waits for a pool thread
 # /health/deep, not /health: the shallow one says ok whatever the worker pool is doing; the deep
 # one is 503 only when a resolve has been in flight past its own timeout (a real wedge), and
 # 200 under mere saturation — so a load spike is never turned into a restart
-probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null; }
+# the probe runs as a BACKGROUND child under `wait`: a foreground command defers the TERM trap
+# until it returns, and a probe that is timing out (5 s) plus the stop drain would overrun
+# docker's 10 s stop timeout — the SIGKILL/137 this script exists to avoid
+probe() {
+  python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
+  PROBE_PID=$!; wait "$PROBE_PID"; rc=$?; PROBE_PID=""; return "$rc"
+}
+PROBE_PID=""
 UP_S=0; FAILS=0
 while kill -0 "$API_PID" 2>/dev/null; do
   if [ -n "$MCP_PID" ] && ! kill -0 "$MCP_PID" 2>/dev/null; then
@@ -258,7 +266,7 @@ while kill -0 "$API_PID" 2>/dev/null; do
       echo "warning: /health probe failed ($FAILS of $HEALTH_FAILS_MAX)" >&2
       if [ "$FAILS" -ge "$HEALTH_FAILS_MAX" ]; then
         echo "error: REST API is not answering /health; ending it so the restart policy brings a fresh one" >&2
-        kill "$API_PID" 2>/dev/null || true
+        kill_tree "$API_PID"   # the whole tree, deepest first — a bare kill of the parent orphans its children
         sleep 5; kill -9 "$API_PID" 2>/dev/null || true
         wait "$API_PID" 2>/dev/null || true
         cleanup

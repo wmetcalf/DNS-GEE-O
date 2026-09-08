@@ -2,6 +2,9 @@ x-dnsgeeo: &dnsgeeo
   # the REST API is each replica's liveness (serve_all.sh exits when it dies); nginx only
   # skips a dead upstream — something has to bring it back
   restart: unless-stopped
+  # serve_all.sh drains in-flight resolves for DNSGEEO_STOP_GRACE_S (5 s) and may be mid-probe
+  # (5 s) when the stop lands; give it room inside docker's own limit instead of the 10 s default
+  stop_grace_period: 30s
   healthcheck:
     test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
     interval: 30s
