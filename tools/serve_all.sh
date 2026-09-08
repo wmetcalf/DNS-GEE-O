@@ -273,6 +273,8 @@ while kill -0 "$API_PID" 2>/dev/null; do
   if [ "$HEALTH_PROBE_ENABLED" = "1" ] && [ "$UP_S" -ge "$HEALTH_GRACE" ] && [ $((UP_S % HEALTH_INTERVAL)) -eq 0 ]; then
     if probe; then
       FAILS=0
+    elif [ -n "$STOPPING" ]; then
+      break   # the stop landed INSIDE the probe: that is not a failed probe, it is the drain path
     else
       FAILS=$((FAILS + 1))
       echo "warning: /health probe failed ($FAILS of $HEALTH_FAILS_MAX)" >&2
@@ -294,7 +296,9 @@ if [ -n "$STOPPING" ]; then
   # DNSGEEO_RESOLVE_TIMEOUT_S); docker's stop timeout is 10 s by default and expiring it is a
   # SIGKILL of this whole container, exit 137. Give the drain a bounded grace, then end it
   # ourselves so the stop is still the clean 0 it is documented to be.
-  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-5}" 5 DNSGEEO_STOP_GRACE_S)"
+  # 25 s by default: inside the composes' 30 s stop_grace_period, long enough for a slow
+  # whois/RDAP resolve to finish (a 5 s cap turned any resolve older than 5 s into a 500)
+  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-25}" 25 DNSGEEO_STOP_GRACE_S)"
   i=0
   while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
   if kill -0 "$API_PID" 2>/dev/null; then
