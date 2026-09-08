@@ -2,6 +2,7 @@
 """Refresh all dnsgeeo data sources if stale."""
 
 import os
+import tempfile
 import sys
 import time
 import urllib.request
@@ -40,16 +41,21 @@ def download_timeout() -> int:
 
 def download_url(url, dest_path):
     """Download a URL to a file atomically."""
-    tmp_path = f"{dest_path}.{os.getpid()}.tmp"   # replicas share /app/data: never one tmp name
+    tmp_path = None
     try:
+        # a UNIQUE temp (mkstemp, O_EXCL) — replicas share /app/data, and a PID is no
+        # distinguisher: each container's PID namespace hands out the same numbers
+        fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp",
+                                        dir=os.path.dirname(dest_path) or ".")
         req = urllib.request.Request(url, headers={"User-Agent": "dnsgeeo/1.0"})
-        with urllib.request.urlopen(req, timeout=download_timeout()) as response, open(tmp_path, "wb") as out:
+        with urllib.request.urlopen(req, timeout=download_timeout()) as response, os.fdopen(fd, "wb") as out:
             out.write(response.read())
+        os.chmod(tmp_path, 0o644)   # mkstemp is 0600; keep the file world-readable like before
         os.replace(tmp_path, dest_path)
         return True
     except Exception as exc:
         log(f"Download failed ({url}): {exc}")
-        if os.path.exists(tmp_path):
+        if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
         return False
 

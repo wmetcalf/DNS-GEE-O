@@ -57,10 +57,13 @@ seed_db() {
     return 0
   fi
   mkdir -p "$(dirname "$2")"
-  if cp -p "$GEOIP_SEED_DIR/$1" "$2.$$.tmp" && mv -f "$2.$$.tmp" "$2"; then
+  # a unique temp (mktemp, O_EXCL), never a fixed or a PID-derived name: replicas share
+  # /app/data and each container's PID namespace hands the same PIDs out
+  tmp="$(mktemp "$2.XXXXXX")" || { echo "warning: could not create a temp file next to $2" >&2; return 0; }
+  if cp -p "$GEOIP_SEED_DIR/$1" "$tmp" && mv -f "$tmp" "$2"; then
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
   else
-    rm -f "$2.$$.tmp"
+    rm -f "$tmp"
     echo "warning: could not seed $2 from $GEOIP_SEED_DIR/$1 (is $(dirname "$2") writable?)" >&2
   fi
 }
@@ -70,7 +73,15 @@ seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"
 # Initial data fetch: the signal lists are refreshed, a MISSING GeoIP database is downloaded
 # (MAXMIND_LICENSE_KEY); a present one is left alone until the background loop ages it out
 if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
-  DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py &
+  # ONE replica at a time on the shared /app/data (flock on the volume): the others wait,
+  # then find the GeoIP databases present and skip their download instead of four replicas
+  # each pulling both editions on one MaxMind key at a cold start
+  REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-/app/data/.refresh.lock}"
+  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
+    DNSGEEO_DATA_FORCE_REFRESH=1 flock -w 1800 "$REFRESH_LOCK" python /app/tools/data_refresh.py &
+  else
+    DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py &
+  fi
   INIT_PID=$!
   wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
   INIT_PID=""
@@ -108,9 +119,12 @@ fi
 # forever, "alive" to kill -0. This loop probes /health itself: after the grace period, three
 # consecutive failed probes (HEALTH_INTERVAL apart) end the API and exit non-zero, which IS
 # what `restart: unless-stopped` acts on. DNSGEEO_HEALTH_PROBE=0 turns the probe off.
-HEALTH_INTERVAL="${DNSGEEO_HEALTH_INTERVAL_S:-30}"
-HEALTH_GRACE="${DNSGEEO_HEALTH_GRACE_S:-300}"
-HEALTH_FAILS_MAX="${DNSGEEO_HEALTH_RETRIES:-3}"
+# validated: a non-numeric (or zero interval) value in arithmetic is a FATAL expansion error
+# that would end this shell — PID 1 — so each falls back to its default with a warning
+num_or() { case "$1" in ''|*[!0-9]*) echo "warning: $3=\"$1\" is not a whole number; using $2" >&2; echo "$2" ;; *) echo "$1" ;; esac; }
+HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1
+HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"
+HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"; [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
 probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health', timeout=5)" 2>/dev/null; }
 UP_S=0; FAILS=0
 while kill -0 "$API_PID" 2>/dev/null; do

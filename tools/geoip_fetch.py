@@ -59,9 +59,13 @@ def download_and_extract(edition_id, license_key, dest_path):
         if not mmdb_path:
             raise RuntimeError(f"{edition_id} mmdb not found in archive")
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        tmp_out = f"{dest_path}.{os.getpid()}.tmp"   # replicas share /app/data: never one tmp name
-        with open(mmdb_path, "rb") as src, open(tmp_out, "wb") as dst:
+        # a UNIQUE temp (mkstemp, O_EXCL) — replicas share /app/data, and a PID is no
+        # distinguisher: each container's PID namespace hands out the same numbers
+        fd, tmp_out = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp",
+                                       dir=os.path.dirname(dest_path) or ".")
+        with open(mmdb_path, "rb") as src, os.fdopen(fd, "wb") as dst:
             dst.write(src.read())
+        os.chmod(tmp_out, 0o644)   # mkstemp is 0600; keep the database world-readable like before
         os.replace(tmp_out, dest_path)
         log(f"Wrote {dest_path}")
 

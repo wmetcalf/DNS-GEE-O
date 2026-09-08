@@ -354,7 +354,8 @@ and never baked into the image; alternatively set `MAXMIND_LICENSE_KEY` for the 
 Without either, the API answers with empty geo/ASN and says so at startup. The databases and the
 refreshed signal lists live in the `dnsgeeo-data` named volume (`/app/data`), so they survive
 `docker compose up --build` and are fetched once — the `-lb` compose shares that one volume across
-its four replicas. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
+its four replicas, and their startup refreshes take turns on a lock in it, so a cold start downloads the
+GeoLite2 databases once, not four times. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
 than 1/true/yes/on or 0/false/no/off is logged and treated as off); if the MCP server exits, the
 API keeps serving. A `docker stop` exits 0 at any point, including during the startup refresh;
 the API ending on its own exits the container non-zero (its own status, or 1), and an API that
