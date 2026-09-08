@@ -341,7 +341,8 @@ def refresh_geoip(refresh_hours):
 
             env = os.environ.copy()
             env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours)
-            subprocess.run([sys.executable, geoip_script], env=env)
+            subprocess.run([sys.executable, geoip_script], env=env,
+                           timeout=int(os.environ.get('DNSGEEO_DOWNLOAD_TIMEOUT_S', '180')) * 3)
     except Exception as exc:
         log(f"GeoIP refresh failed: {exc}")
 

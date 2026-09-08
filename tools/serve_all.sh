@@ -5,7 +5,9 @@ API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
 API_PORT="${DNSGEEO_API_PORT:-8080}"
 MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
-MCP_ENABLED="${DNSGEEO_MCP:-1}"
+# DNSGEEO_MCP: 1/true/yes/on enable (the default); anything else disables — the compose uses
+# "true" for its other flags, so "true" must mean on here too.
+case "$(echo "${DNSGEEO_MCP:-1}" | tr 'A-Z' 'a-z')" in 1|true|yes|on) MCP_ENABLED=1 ;; *) MCP_ENABLED=0 ;; esac
 DATA_REFRESH_HOURS="${DNSGEEO_DATA_REFRESH_HOURS:-24}"
 GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 
@@ -14,12 +16,23 @@ GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 # here, so the container never writes into the host's checkout — or by the auto-download when
 # MAXMIND_LICENSE_KEY is set (data_refresh.py runs it below).
 seed_db() {
-  # $1 = seed file name in the mount, $2 = the destination the API reads (DNSGEEO_*_DB)
+  # $1 = seed file name in the mount, $2 = the destination the API reads (DNSGEEO_*_DB).
+  # The seed wins only when the destination is missing or OLDER than the seed: a database the
+  # background refresh downloaded last night must not be replaced by a stale seed at restart.
   [ -n "$2" ] || return 0
-  if [ -f "$GEOIP_SEED_DIR/$1" ] && ! cmp -s "$GEOIP_SEED_DIR/$1" "$2" 2>/dev/null; then
-    mkdir -p "$(dirname "$2")"
-    cp "$GEOIP_SEED_DIR/$1" "$2.tmp" && mv -f "$2.tmp" "$2"
+  [ -f "$GEOIP_SEED_DIR/$1" ] || return 0
+  if [ -f "$2" ] && [ ! "$GEOIP_SEED_DIR/$1" -nt "$2" ]; then
+    return 0
+  fi
+  if cmp -s "$GEOIP_SEED_DIR/$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$2")"
+  if cp -p "$GEOIP_SEED_DIR/$1" "$2.tmp" && mv -f "$2.tmp" "$2"; then
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
+  else
+    rm -f "$2.tmp"
+    echo "warning: could not seed $2 from $GEOIP_SEED_DIR/$1 (is $(dirname "$2") writable?)" >&2
   fi
 }
 seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"
@@ -69,8 +82,10 @@ cleanup() {
 }
 
 # A stop requested from outside (docker stop / compose down) is a CLEAN exit — 0 — so a
-# restart policy or a CI runner does not read an operator's stop as a crash. Only the API
-# dying on its own is a failure, reported with the API's own status.
+# restart policy or a CI runner does not read an operator's stop as a crash. The API ending on
+# its own is a failure whatever its status: a non-zero status is propagated, and an API that
+# exits 0 without being asked to still exits this container 1, so `restart: unless-stopped`
+# brings it back instead of leaving a dead container that looks like a clean stop.
 STOPPING=""
 on_signal() { STOPPING=1; cleanup; }
 trap on_signal INT TERM

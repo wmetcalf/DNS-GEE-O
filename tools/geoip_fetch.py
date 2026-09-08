@@ -31,7 +31,7 @@ def download_and_extract(edition_id, license_key, dest_path):
         headers = {"Authorization": f"Basic {credentials}"}
 
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as response, open(archive_path, "wb") as out_file:
+        with urllib.request.urlopen(req, timeout=int(os.environ.get('DNSGEEO_DOWNLOAD_TIMEOUT_S', '180'))) as response, open(archive_path, "wb") as out_file:
             out_file.write(response.read())
         with tarfile.open(archive_path, "r:gz") as tar:
             tar.extractall(tmpdir)
