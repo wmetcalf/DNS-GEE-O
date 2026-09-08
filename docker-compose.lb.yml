@@ -14,6 +14,8 @@ x-dnsgeeo: &dnsgeeo
     - 8.8.4.4
   environment:
     DNSGEEO_DOH: "true"
+    # the MCP switch serve_all.sh reads; set DNSGEEO_MCP=0 on the host to run the API alone
+    DNSGEEO_MCP: "${DNSGEEO_MCP:-true}"
     DNSGEEO_SIGNALS: "true"
     DNSGEEO_TRANCO_TIER: "1m"
     DNSGEEO_WHOIS_REDIS_URL: redis://redis:6379/0
