@@ -93,20 +93,38 @@ sync_image_data() {
     [ -f "$src" ] || continue
     n="$(basename "$src")"; dst="$DATA_DIR/$n"
     new="$(sha256sum < "$src" | cut -d' ' -f1)"
-    recorded="$(grep " $n\$" "$manifest" | tail -1 | cut -d' ' -f1)"
+    recorded="$(grep -F -- " $n" "$manifest" | awk -v n="$n" 'substr($0, index($0, " ") + 1) == n { h = $1 } END { print h }')"
     if [ -f "$dst" ]; then
       have="$(sha256sum < "$dst" | cut -d' ' -f1)"
-      [ "$have" = "$new" ] && continue                        # already the image's version
+      if [ "$have" = "$new" ]; then
+        # already the image's version — RECORD it (a volume docker initialised from the
+        # image's own /app/data matches on the first run; without the record every later
+        # rebuild would look like unknown provenance and never sync)
+        [ "$recorded" = "$new" ] || record_image_hash "$n" "$new"
+        continue
+      fi
       [ -n "$recorded" ] && [ "$have" != "$recorded" ] && continue   # the runtime changed it: volume wins
       [ -z "$recorded" ] && continue                          # unknown provenance: never clobber
     fi
-    if cp -p "$src" "$dst"; then
-      { grep -v " $n\$" "$manifest" || true; } > "$manifest.new"; echo "$new $n" >> "$manifest.new"; mv -f "$manifest.new" "$manifest"   # (grep's "no lines" status must not trip set -e)
+    # atomic: another replica's API may be reading the file this replaces
+    t="$(mktemp "$dst.XXXXXX")" || continue
+    if cp -p "$src" "$t" && mv -f "$t" "$dst"; then
+      record_image_hash "$n" "$new"
       echo "synced $n from the image" >&2
+    else
+      rm -f "$t"
     fi
   done
 }
-sync_image_data
+record_image_hash() {  # $1 name, $2 sha256 — rewrite the manifest atomically (mktemp, never a fixed name)
+  t="$(mktemp "$manifest.XXXXXX")" || return 0
+  { awk -v n="$1" 'substr($0, index($0, " ") + 1) != n' "$manifest"; echo "$2 $1"; } > "$t" && mv -f "$t" "$manifest" || rm -f "$t"
+}
+# under the refresh lock (defined below): four replicas start together on one volume
+with_refresh_lock() {  # $1 max wait seconds, then the command
+  w="$1"; shift
+  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then flock -w "$w" "$REFRESH_LOCK" "$@"; else "$@"; fi
+}
 # temporaries a SIGKILLed refresh left behind (a docker stop mid-download, a timeout) are
 # random-named and on the persistent volume now; nothing else would ever reclaim them
 find "$DATA_DIR" -maxdepth 1 -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
@@ -119,13 +137,15 @@ find "$DATA_DIR" -maxdepth 1 -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null
 REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
 LOCK_WAIT="${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}"
 locked_refresh() {  # runs data_refresh.py under the lock; args pass through
-  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
-    flock -w "$LOCK_WAIT" "$REFRESH_LOCK" python /app/tools/data_refresh.py "$@" || {
-      rc=$?; [ "$rc" -eq 1 ] && echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2; return "$rc"; }
-  else
-    python /app/tools/data_refresh.py "$@"
-  fi
+  with_refresh_lock "$LOCK_WAIT" python /app/tools/data_refresh.py "$@" || {
+    rc=$?; [ "$rc" -eq 1 ] && echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2; return "$rc"; }
 }
+# the image->volume sync, serialised across replicas like every other writer of the volume
+if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
+  ( flock -w 600 9 || exit 0; sync_image_data ) 9>>"$REFRESH_LOCK"
+else
+  sync_image_data
+fi
 
 # Initial data fetch: the signal lists are refreshed, a MISSING GeoIP database is downloaded
 # (MAXMIND_LICENSE_KEY); a present one is left alone until the background loop ages it out
