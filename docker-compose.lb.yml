@@ -23,6 +23,11 @@ x-dnsgeeo: &dnsgeeo
     # MAXMIND_LICENSE_KEY: "YOUR_MAXMIND_LICENSE_KEY"
   volumes:
     - ./data:/geoip:ro
+    # ONE named volume shared by the four replicas: the databases and signal lists are fetched
+    # once and kept across recreates instead of four times per `up` (eight concurrent GeoLite2
+    # requests on one license key was how MaxMind throttling reached this stack). Writers land
+    # files under per-process temp names and rename, so concurrent refreshes never tear a file.
+    - dnsgeeo-data:/app/data
   depends_on:
     - redis
 
@@ -52,3 +57,6 @@ services:
       - dnsgeeo-4
     volumes:
       - ./tools/nginx-lb.conf:/etc/nginx/nginx.conf:ro
+
+volumes:
+  dnsgeeo-data:

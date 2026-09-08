@@ -351,13 +351,20 @@ docker compose up --build
 The compose mounts `./data` read-only at `/geoip` as a seed: put your `GeoLite2-City.mmdb` and
 `GeoLite2-ASN.mmdb` there and the container copies them into place at start (they are licensed
 and never baked into the image; alternatively set `MAXMIND_LICENSE_KEY` for the auto-download).
-Without either, the API answers with empty geo/ASN and says so at startup. `DNSGEEO_MCP=0` runs
-the REST API without the MCP server; if the MCP server exits, the API keeps serving. A
-`docker stop` exits 0; the API ending on its own exits the container non-zero (its own status,
-or 1) so the restart policy brings it back.
+Without either, the API answers with empty geo/ASN and says so at startup. The databases and the
+refreshed signal lists live in the `dnsgeeo-data` named volume (`/app/data`), so they survive
+`docker compose up --build` and are fetched once — the `-lb` compose shares that one volume across
+its four replicas. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
+than 1/true/yes/on or 0/false/no/off is logged and treated as off); if the MCP server exits, the
+API keeps serving. A `docker stop` exits 0 at any point, including during the startup refresh;
+the API ending on its own exits the container non-zero (its own status, or 1), and an API that
+stops answering `/health` (three probes 30 s apart, after a 5-minute grace) is ended the same
+way, so `restart: unless-stopped` brings back a fresh one in both cases.
 
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
+- `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-download timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
+- `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default 1 / 300 / 30 / 3) - the container's own liveness probe of `/health`
 - `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48)
 - `DNSGEEO_CITY_DB` / `DNSGEEO_ASN_DB` (override DB paths in container)
 - `DNSGEEO_WHOIS_TOOL` / `DNSGEEO_WHOIS_PYTHON` (override WHOIS helper paths)

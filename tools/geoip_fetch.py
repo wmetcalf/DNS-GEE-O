@@ -15,6 +15,19 @@ def log(msg):
     sys.stderr.write(msg + "\n")
 
 
+def download_timeout() -> int:
+    """DNSGEEO_DOWNLOAD_TIMEOUT_S, seconds; empty or non-numeric falls back to 180 with ONE
+    warning instead of every download failing with an int() error."""
+    raw = os.environ.get("DNSGEEO_DOWNLOAD_TIMEOUT_S", "").strip()
+    if not raw:
+        return 180
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        log(f"warning: DNSGEEO_DOWNLOAD_TIMEOUT_S={raw!r} is not a number of seconds; using 180")
+        return 180
+
+
 def download_and_extract(edition_id, license_key, dest_path):
     # Build URL without license key (security: don't put secrets in URLs)
     url = (
@@ -31,7 +44,7 @@ def download_and_extract(edition_id, license_key, dest_path):
         headers = {"Authorization": f"Basic {credentials}"}
 
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=int(os.environ.get('DNSGEEO_DOWNLOAD_TIMEOUT_S', '180'))) as response, open(archive_path, "wb") as out_file:
+        with urllib.request.urlopen(req, timeout=download_timeout()) as response, open(archive_path, "wb") as out_file:
             out_file.write(response.read())
         with tarfile.open(archive_path, "r:gz") as tar:
             tar.extractall(tmpdir)
@@ -46,7 +59,7 @@ def download_and_extract(edition_id, license_key, dest_path):
         if not mmdb_path:
             raise RuntimeError(f"{edition_id} mmdb not found in archive")
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        tmp_out = dest_path + ".tmp"
+        tmp_out = f"{dest_path}.{os.getpid()}.tmp"   # replicas share /app/data: never one tmp name
         with open(mmdb_path, "rb") as src, open(tmp_out, "wb") as dst:
             dst.write(src.read())
         os.replace(tmp_out, dest_path)

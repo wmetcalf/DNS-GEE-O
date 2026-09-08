@@ -7,9 +7,38 @@ MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
 # DNSGEEO_MCP: 1/true/yes/on enable (the default); anything else disables — the compose uses
 # "true" for its other flags, so "true" must mean on here too.
-case "$(echo "${DNSGEEO_MCP:-1}" | tr 'A-Z' 'a-z')" in 1|true|yes|on) MCP_ENABLED=1 ;; *) MCP_ENABLED=0 ;; esac
+case "$(echo "${DNSGEEO_MCP:-1}" | tr 'A-Z' 'a-z')" in
+  1|true|yes|on) MCP_ENABLED=1; echo "MCP server: enabled (DNSGEEO_MCP=${DNSGEEO_MCP:-1})" >&2 ;;
+  0|false|no|off) MCP_ENABLED=0; echo "MCP server: disabled (DNSGEEO_MCP=$DNSGEEO_MCP)" >&2 ;;
+  *) MCP_ENABLED=0; echo "warning: DNSGEEO_MCP=\"$DNSGEEO_MCP\" is not one of 1/true/yes/on or 0/false/no/off; MCP server DISABLED" >&2 ;;
+esac
 DATA_REFRESH_HOURS="${DNSGEEO_DATA_REFRESH_HOURS:-24}"
 GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
+
+# SIGNALS FIRST. This script is PID 1 in the container, and PID 1 IGNORES a signal it has no
+# handler for: with the traps installed only after the startup work below (a forced refresh
+# that downloads a dozen lists and, with a key, the GeoIP databases — minutes on a cold
+# start), a `docker stop` during that window was dropped, docker waited out its stop timeout
+# and SIGKILLed the container (exit 137). The traps go in before anything slow, and the slow
+# work runs as a background child under `wait`, which a trapped signal interrupts.
+API_PID=""; MCP_PID=""; REFRESH_PID=""; INIT_PID=""
+CLEANED=""
+cleanup() {
+  [ -n "$CLEANED" ] && return 0
+  CLEANED=1
+  for p in "$API_PID" "$MCP_PID" "$REFRESH_PID" "$INIT_PID"; do
+    [ -n "$p" ] && kill "$p" 2>/dev/null || true
+  done
+}
+# A stop requested from outside (docker stop / compose down) is a CLEAN exit — 0 — so a
+# restart policy or a CI runner does not read an operator's stop as a crash. The API ending on
+# its own is a failure whatever its status: a non-zero status is propagated, and an API that
+# exits 0 without being asked to still exits this container 1, so `restart: unless-stopped`
+# brings it back instead of leaving a dead container that looks like a clean stop.
+STOPPING=""
+on_signal() { STOPPING=1; cleanup; [ -n "$API_PID" ] || exit 0; }
+trap on_signal INT TERM
+trap cleanup EXIT
 
 # The GeoIP databases are licensed (MaxMind) and never baked into the image. They arrive either
 # by the read-only seed mount (docker-compose mounts ./data at /geoip:ro) — copied into /app/data
@@ -28,10 +57,10 @@ seed_db() {
     return 0
   fi
   mkdir -p "$(dirname "$2")"
-  if cp -p "$GEOIP_SEED_DIR/$1" "$2.tmp" && mv -f "$2.tmp" "$2"; then
+  if cp -p "$GEOIP_SEED_DIR/$1" "$2.$$.tmp" && mv -f "$2.$$.tmp" "$2"; then
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
   else
-    rm -f "$2.tmp"
+    rm -f "$2.$$.tmp"
     echo "warning: could not seed $2 from $GEOIP_SEED_DIR/$1 (is $(dirname "$2") writable?)" >&2
   fi
 }
@@ -41,7 +70,10 @@ seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"
 # Initial data fetch: the signal lists are refreshed, a MISSING GeoIP database is downloaded
 # (MAXMIND_LICENSE_KEY); a present one is left alone until the background loop ages it out
 if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
-  DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py || echo "warning: initial data refresh failed; continuing" >&2
+  DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py &
+  INIT_PID=$!
+  wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
+  INIT_PID=""
 fi
 
 for db in "${DNSGEEO_CITY_DB:-}" "${DNSGEEO_ASN_DB:-}"; do
@@ -53,14 +85,12 @@ API_PID=$!
 
 # The MCP server is optional (DNSGEEO_MCP=0 disables it). If it dies, the REST API stays up:
 # the API is this container's liveness, the MCP is a convenience.
-MCP_PID=""
 if [ "$MCP_ENABLED" = "1" ]; then
   python /app/tools/mcp_server.py --host "$MCP_HOST" --port "$MCP_PORT" &
   MCP_PID=$!
 fi
 
 # Background data refresh loop
-REFRESH_PID=""
 if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
   (
@@ -72,31 +102,40 @@ if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_PID=$!
 fi
 
-CLEANED=""
-cleanup() {
-  [ -n "$CLEANED" ] && return 0
-  CLEANED=1
-  kill "$API_PID" 2>/dev/null || true
-  [ -n "$MCP_PID" ] && kill "$MCP_PID" 2>/dev/null || true
-  [ -n "$REFRESH_PID" ] && kill "$REFRESH_PID" 2>/dev/null || true
-}
-
-# A stop requested from outside (docker stop / compose down) is a CLEAN exit — 0 — so a
-# restart policy or a CI runner does not read an operator's stop as a crash. The API ending on
-# its own is a failure whatever its status: a non-zero status is propagated, and an API that
-# exits 0 without being asked to still exits this container 1, so `restart: unless-stopped`
-# brings it back instead of leaving a dead container that looks like a clean stop.
-STOPPING=""
-on_signal() { STOPPING=1; cleanup; }
-trap on_signal INT TERM
-trap cleanup EXIT
-
+# LIVENESS IS ANSWERING, NOT EXISTING. A restart policy only reacts to the process exiting,
+# and nothing restarts a container for a failing healthcheck (compose never did; nginx never
+# reads it) — so a uvicorn that still holds the socket but no longer answers would sit there
+# forever, "alive" to kill -0. This loop probes /health itself: after the grace period, three
+# consecutive failed probes (HEALTH_INTERVAL apart) end the API and exit non-zero, which IS
+# what `restart: unless-stopped` acts on. DNSGEEO_HEALTH_PROBE=0 turns the probe off.
+HEALTH_INTERVAL="${DNSGEEO_HEALTH_INTERVAL_S:-30}"
+HEALTH_GRACE="${DNSGEEO_HEALTH_GRACE_S:-300}"
+HEALTH_FAILS_MAX="${DNSGEEO_HEALTH_RETRIES:-3}"
+probe() { python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health', timeout=5)" 2>/dev/null; }
+UP_S=0; FAILS=0
 while kill -0 "$API_PID" 2>/dev/null; do
   if [ -n "$MCP_PID" ] && ! kill -0 "$MCP_PID" 2>/dev/null; then
     echo "warning: MCP server exited; REST API continues (set DNSGEEO_MCP=0 to not start it)" >&2
     MCP_PID=""
   fi
   sleep 1
+  UP_S=$((UP_S + 1))
+  if [ "${DNSGEEO_HEALTH_PROBE:-1}" = "1" ] && [ "$UP_S" -ge "$HEALTH_GRACE" ] && [ $((UP_S % HEALTH_INTERVAL)) -eq 0 ]; then
+    if probe; then
+      FAILS=0
+    else
+      FAILS=$((FAILS + 1))
+      echo "warning: /health probe failed ($FAILS of $HEALTH_FAILS_MAX)" >&2
+      if [ "$FAILS" -ge "$HEALTH_FAILS_MAX" ]; then
+        echo "error: REST API is not answering /health; ending it so the restart policy brings a fresh one" >&2
+        kill "$API_PID" 2>/dev/null || true
+        sleep 5; kill -9 "$API_PID" 2>/dev/null || true
+        wait "$API_PID" 2>/dev/null || true
+        cleanup
+        exit 1
+      fi
+    fi
+  fi
 done
 
 set +e

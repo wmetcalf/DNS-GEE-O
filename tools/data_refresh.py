@@ -25,12 +25,25 @@ def needs_refresh(path, refresh_hours):
     return age_hours >= refresh_hours
 
 
+def download_timeout() -> int:
+    """DNSGEEO_DOWNLOAD_TIMEOUT_S, seconds; empty or non-numeric falls back to 180 with ONE
+    warning instead of every download failing with an int() error."""
+    raw = os.environ.get("DNSGEEO_DOWNLOAD_TIMEOUT_S", "").strip()
+    if not raw:
+        return 180
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        log(f"warning: DNSGEEO_DOWNLOAD_TIMEOUT_S={raw!r} is not a number of seconds; using 180")
+        return 180
+
+
 def download_url(url, dest_path):
     """Download a URL to a file atomically."""
-    tmp_path = dest_path + ".tmp"
+    tmp_path = f"{dest_path}.{os.getpid()}.tmp"   # replicas share /app/data: never one tmp name
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "dnsgeeo/1.0"})
-        with urllib.request.urlopen(req, timeout=int(os.environ.get('DNSGEEO_DOWNLOAD_TIMEOUT_S', '180'))) as response, open(tmp_path, "wb") as out:
+        with urllib.request.urlopen(req, timeout=download_timeout()) as response, open(tmp_path, "wb") as out:
             out.write(response.read())
         os.replace(tmp_path, dest_path)
         return True
@@ -342,7 +355,7 @@ def refresh_geoip(refresh_hours):
             env = os.environ.copy()
             env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours)
             subprocess.run([sys.executable, geoip_script], env=env,
-                           timeout=int(os.environ.get('DNSGEEO_DOWNLOAD_TIMEOUT_S', '180')) * 3)
+                           timeout=download_timeout() * 3)
     except Exception as exc:
         log(f"GeoIP refresh failed: {exc}")
 

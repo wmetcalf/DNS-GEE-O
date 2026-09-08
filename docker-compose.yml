@@ -23,6 +23,10 @@ services:
     # container's forced refresh overwrite git-tracked files in your checkout.
     volumes:
       - ./data:/geoip:ro
+      # /app/data is where the seeded/auto-downloaded databases and the refreshed signal lists
+      # LIVE; without a volume it was the container's writable layer, thrown away on every
+      # recreate — with MAXMIND_LICENSE_KEY that meant ~80 MB re-fetched from MaxMind per `up`
+      - dnsgeeo-data:/app/data
     # the REST API is this container's liveness (serve_all.sh exits when it dies)
     restart: unless-stopped
     healthcheck:
@@ -38,3 +42,6 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+
+volumes:
+  dnsgeeo-data:
