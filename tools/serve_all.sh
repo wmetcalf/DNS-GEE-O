@@ -19,7 +19,12 @@ bool_or() {  # $1 value, $2 default (1/0), $3 name -> prints 1 or 0
 MCP_ENABLED="$(bool_or "${DNSGEEO_MCP:-}" 1 DNSGEEO_MCP)"
 [ "$MCP_ENABLED" = 1 ] && echo "MCP server: enabled (DNSGEEO_MCP=${DNSGEEO_MCP:-unset})" >&2 || echo "MCP server: disabled (DNSGEEO_MCP=${DNSGEEO_MCP:-unset})" >&2
 HEALTH_PROBE_ENABLED="$(bool_or "${DNSGEEO_HEALTH_PROBE:-}" 1 DNSGEEO_HEALTH_PROBE)"
-DATA_REFRESH_HOURS="${DNSGEEO_DATA_REFRESH_HOURS:-24}"
+# numbers: a non-numeric value in shell arithmetic is a FATAL expansion error that would end
+# this shell — PID 1 — so each falls back to its default with a warning
+num_or() {  # digits only, and leading zeros stripped: dash reads "08"/"010" in $((...)) as OCTAL (fatal, or silently wrong)
+  case "$1" in ''|*[!0-9]*) echo "warning: $3=\"$1\" is not a whole number; using $2" >&2; echo "$2" ;;
+    *) v="$(echo "$1" | sed 's/^0*//')"; echo "${v:-0}" ;; esac; }
+DATA_REFRESH_HOURS="$(num_or "${DNSGEEO_DATA_REFRESH_HOURS:-24}" 24 DNSGEEO_DATA_REFRESH_HOURS)"
 GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 
 # SIGNALS FIRST. This script is PID 1 in the container, and PID 1 IGNORES a signal it has no
@@ -30,11 +35,25 @@ GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 # work runs as a background child under `wait`, which a trapped signal interrupts.
 API_PID=""; MCP_PID=""; REFRESH_PID=""; INIT_PID=""
 CLEANED=""
+# A recorded PID is often only the TOP of a tree — the refresh is subshell -> flock -> python —
+# and a bare kill of the top would leave python to be SIGKILLed by the kernel with its
+# half-written temp on the volume. kill_tree walks /proc for descendants (deepest first) so
+# every process gets the TERM its handlers were written for.
+kill_tree() {  # $1 pid
+  [ -n "$1" ] || return 0
+  if [ -d /proc/1 ]; then
+    for c in /proc/[0-9]*; do
+      cp="$(cut -d' ' -f4 "$c/stat" 2>/dev/null || true)"   # (an entry may vanish mid-scan: not fatal under set -e)
+      [ "$cp" = "$1" ] && kill_tree "${c#/proc/}"
+    done
+  fi
+  kill "$1" 2>/dev/null || true
+}
 cleanup() {
   [ -n "$CLEANED" ] && return 0
   CLEANED=1
   for p in "$API_PID" "$MCP_PID" "$REFRESH_PID" "$INIT_PID"; do
-    [ -n "$p" ] && kill "$p" 2>/dev/null || true
+    kill_tree "$p"
   done
 }
 # A stop requested from outside (docker stop / compose down) is a CLEAN exit — 0 — so a
@@ -66,7 +85,7 @@ seed_db() {
   mkdir -p "$(dirname "$2")"
   # a unique temp (mktemp, O_EXCL), never a fixed or a PID-derived name: replicas share
   # /app/data and each container's PID namespace hands the same PIDs out
-  tmp="$(mktemp "$2.XXXXXX")" || { echo "warning: could not create a temp file next to $2" >&2; return 0; }
+  tmp="$(mktemp --suffix=.tmp "$2.XXXXXX")" || { echo "warning: could not create a temp file next to $2" >&2; return 0; }
   if cp -p "$GEOIP_SEED_DIR/$1" "$tmp" && mv -f "$tmp" "$2"; then
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
   else
@@ -107,7 +126,7 @@ sync_image_data() {
       [ -z "$recorded" ] && continue                          # unknown provenance: never clobber
     fi
     # atomic: another replica's API may be reading the file this replaces
-    t="$(mktemp "$dst.XXXXXX")" || continue
+    t="$(mktemp --suffix=.tmp "$dst.XXXXXX")" || continue
     if cp -p "$src" "$t" && mv -f "$t" "$dst"; then
       record_image_hash "$n" "$new"
       echo "synced $n from the image" >&2
@@ -117,17 +136,20 @@ sync_image_data() {
   done
 }
 record_image_hash() {  # $1 name, $2 sha256 — rewrite the manifest atomically (mktemp, never a fixed name)
-  t="$(mktemp "$manifest.XXXXXX")" || return 0
+  t="$(mktemp --suffix=.tmp "$manifest.XXXXXX")" || return 0
   { awk -v n="$1" 'substr($0, index($0, " ") + 1) != n' "$manifest"; echo "$2 $1"; } > "$t" && mv -f "$t" "$manifest" || rm -f "$t"
 }
 # under the refresh lock (defined below): four replicas start together on one volume
 with_refresh_lock() {  # $1 max wait seconds, then the command
   w="$1"; shift
-  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then flock -w "$w" "$REFRESH_LOCK" "$@"; else "$@"; fi
+  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then flock -w "$w" -E 75 "$REFRESH_LOCK" "$@"; else "$@"; fi
 }
-# temporaries a SIGKILLed refresh left behind (a docker stop mid-download, a timeout) are
-# random-named and on the persistent volume now; nothing else would ever reclaim them
+LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py itself exits with
+# temporaries a SIGKILLed writer left behind (a timeout, an abrupt stop) are random-named and
+# on the persistent volume now; nothing else would ever reclaim them. EVERY writer — the python
+# downloads and the shell copies above — names its temp <file>.<random>.tmp so one sweep covers all
 find "$DATA_DIR" -maxdepth 1 -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
+find "$DATA_DIR" -maxdepth 1 -name '.*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
 
 # ONE replica at a time on the shared /app/data (flock on the volume) for EVERY refresh, the
 # startup one and the daily one alike: the others wait, then find fresh data present and skip,
@@ -138,10 +160,15 @@ REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
 LOCK_WAIT="${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}"
 locked_refresh() {  # runs data_refresh.py under the lock; args pass through
   with_refresh_lock "$LOCK_WAIT" python /app/tools/data_refresh.py "$@" || {
-    rc=$?; [ "$rc" -eq 1 ] && echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2; return "$rc"; }
+    rc=$?
+    if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
+    else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
+    return "$rc"; }
 }
 # the image->volume sync, serialised across replicas like every other writer of the volume
-if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
+if [ ! -d "$IMAGE_DATA" ]; then
+  :   # nothing to sync (an image built without data-image): don't even take the lock
+elif command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
   ( flock -w 600 9 || exit 0; sync_image_data ) 9>>"$REFRESH_LOCK"
 else
   sync_image_data
@@ -188,9 +215,6 @@ fi
 # forever, "alive" to kill -0. This loop probes /health itself: after the grace period, three
 # consecutive failed probes (HEALTH_INTERVAL apart) end the API and exit non-zero, which IS
 # what `restart: unless-stopped` acts on. DNSGEEO_HEALTH_PROBE=0 turns the probe off.
-# validated: a non-numeric (or zero interval) value in arithmetic is a FATAL expansion error
-# that would end this shell — PID 1 — so each falls back to its default with a warning
-num_or() { case "$1" in ''|*[!0-9]*) echo "warning: $3=\"$1\" is not a whole number; using $2" >&2; echo "$2" ;; *) echo "$1" ;; esac; }
 HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1
 HEALTH_GRACE="$(num_or "${DNSGEEO_HEALTH_GRACE_S:-300}" 300 DNSGEEO_HEALTH_GRACE_S)"
 HEALTH_FAILS_MAX="$(num_or "${DNSGEEO_HEALTH_RETRIES:-3}" 3 DNSGEEO_HEALTH_RETRIES)"; [ "$HEALTH_FAILS_MAX" -ge 1 ] || HEALTH_FAILS_MAX=1
