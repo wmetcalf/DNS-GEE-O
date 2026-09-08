@@ -54,11 +54,15 @@ def download_and_extract(edition_id, license_key, dest_path):
 
 
 def needs_refresh(path, refresh_hours):
-    if refresh_hours <= 0:
-        # refresh_hours<=0 means "force refresh" — the SAME convention as data_refresh.py,
-        # which passes 0 through on its force path. Reading it as "never" here made the
-        # startup auto-download a no-op while the databases were absent.
+    # A MISSING database is always fetched — that is what the startup force path
+    # (data_refresh passes refresh_hours=0) is for, and reading 0 as "never" made it a
+    # no-op at the one moment it mattered. A PRESENT database is not re-downloaded on
+    # every start: these are 68 MB, licensed and rate-limited, and the seed mount may have
+    # just supplied them. refresh_hours>0 (the background loop) ages it out.
+    if not os.path.exists(path):
         return True
+    if refresh_hours <= 0:
+        return False
     if not os.path.exists(path):
         return True
     try:

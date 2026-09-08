@@ -13,14 +13,20 @@ GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 # by the read-only seed mount (docker-compose mounts ./data at /geoip:ro) — copied into /app/data
 # here, so the container never writes into the host's checkout — or by the auto-download when
 # MAXMIND_LICENSE_KEY is set (data_refresh.py runs it below).
-for name in GeoLite2-City.mmdb GeoLite2-ASN.mmdb; do
-  if [ -f "$GEOIP_SEED_DIR/$name" ] && ! cmp -s "$GEOIP_SEED_DIR/$name" "/app/data/$name" 2>/dev/null; then
-    cp "$GEOIP_SEED_DIR/$name" "/app/data/$name.tmp" && mv -f "/app/data/$name.tmp" "/app/data/$name"
-    echo "seeded /app/data/$name from $GEOIP_SEED_DIR" >&2
+seed_db() {
+  # $1 = seed file name in the mount, $2 = the destination the API reads (DNSGEEO_*_DB)
+  [ -n "$2" ] || return 0
+  if [ -f "$GEOIP_SEED_DIR/$1" ] && ! cmp -s "$GEOIP_SEED_DIR/$1" "$2" 2>/dev/null; then
+    mkdir -p "$(dirname "$2")"
+    cp "$GEOIP_SEED_DIR/$1" "$2.tmp" && mv -f "$2.tmp" "$2"
+    echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
   fi
-done
+}
+seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"
+seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"
 
-# Initial data fetch (force download of missing files)
+# Initial data fetch: the signal lists are refreshed, a MISSING GeoIP database is downloaded
+# (MAXMIND_LICENSE_KEY); a present one is left alone until the background loop ages it out
 if [ "${DNSGEEO_SKIP_DATA_REFRESH:-0}" != "1" ]; then
   DNSGEEO_DATA_FORCE_REFRESH=1 python /app/tools/data_refresh.py || echo "warning: initial data refresh failed; continuing" >&2
 fi

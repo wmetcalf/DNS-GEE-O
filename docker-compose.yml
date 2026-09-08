@@ -28,7 +28,11 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      # the first start downloads the signal lists (and the GeoIP databases when a key is
+      # set) BEFORE the API binds; that is not unhealthy, it is slow
+      start_period: 5m
     depends_on:
       - redis
   redis:
     image: redis:7-alpine
+    restart: unless-stopped

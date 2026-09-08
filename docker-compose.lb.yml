@@ -11,7 +11,7 @@ x-dnsgeeo: &dnsgeeo
     DNSGEEO_WHOIS_CACHE_TTL_HOURS: "48"
     # MAXMIND_LICENSE_KEY: "YOUR_MAXMIND_LICENSE_KEY"
   volumes:
-    - ./data:/app/data
+    - ./data:/geoip:ro
   depends_on:
     - redis
 
