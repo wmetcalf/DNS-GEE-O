@@ -365,6 +365,11 @@ the API ending on its own exits the container non-zero (its own status, or 1), a
 resolve stuck past its own timeout (`/health/deep`, three probes 30 s apart, after a 5-minute grace) is ended the same
 way, so `restart: unless-stopped` brings back a fresh one in both cases.
 
+**Migrating from the old `./data` bind mount:** the volume is seeded from the image (which carries no
+`data/sublime/` lists) and by the first refresh. Curated lists, a pinned `lolfsaas.json` or PSL that lived in
+`./data` are NOT picked up on their own — copy them into the volume once, before the first `up`:
+`docker run --rm -v "$PWD/data:/src:ro" -v dnsgeeo-data:/dst busybox cp -r /src/. /dst/`.
+
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
 - `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-recv socket timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180

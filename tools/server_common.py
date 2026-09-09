@@ -9,7 +9,7 @@ import signal
 from typing import Any, Dict, List, Optional
 
 
-_CRED = re.compile(r"://[^/@\s]+@")   # user:password@ in any URL the binary may quote back (go-redis quotes the whole URL on a parse error)
+_CRED = re.compile(r"://[^/\s]+@")   # user:password@ in any URL the binary may quote back (go-redis quotes the whole URL on a parse error); greedy to the LAST @ before the host, since a raw password may itself contain one
 
 
 def _redact(text: str) -> str:
@@ -189,11 +189,13 @@ def run_dnsgeeo(
         args += ["--whois"]
     elif whois is False:
         args += ["--whois=false"]
-    if whois is not False:   # the binary's own default is whois ON: the helper's configured paths (DNSGEEO_WHOIS_TOOL/PYTHON) must reach it on the default path too, not only when a request says whois=true
-        tool = whois_tool or _default_whois_tool()
+    if whois is not False:   # the binary's own default is whois ON: the helper's CONFIGURED paths must reach it on the default path too —
+        # but only when something configured them (a request value or DNSGEEO_WHOIS_TOOL/PYTHON): an unconditional
+        # default would override the path and interpreter the binary's own config file (written by install.sh) provides
+        tool = whois_tool or os.environ.get("DNSGEEO_WHOIS_TOOL", "").strip()
         if tool:
             args += ["--whois-tool", tool]
-        py = whois_python or _default_whois_python()
+        py = whois_python or os.environ.get("DNSGEEO_WHOIS_PYTHON", "").strip()
         if py:
             args += ["--whois-python", py]
         if whois_timeout_ms is not None:
