@@ -102,18 +102,12 @@ def _is_invisible(c: str) -> bool:
 
 
 def _joiner_out_of_place(t: str) -> bool:
-    """Every context IDNA gives a joiner (RFC 5892 A.1/A.2: a virama BEFORE a ZWNJ or ZWJ — which may end the
-    label — or joining letters on both sides of a ZWNJ) has a non-ASCII character before it and never an ASCII
-    letter or digit after it: a joiner between two ASCII letters (go‌ogle) is never a name, and the binary would
-    resolve and echo it. The helper rules on the full context; this refuses the cheap certainty."""
-    for i, c in enumerate(t):
-        if c not in "\u200c\u200d":
-            continue
-        if i == 0 or t[i - 1].isascii():
-            return True
-        if i + 1 < len(t) and t[i + 1].isascii() and t[i + 1] != ".":
-            return True
-    return False
+    """Every context IDNA gives a joiner (RFC 5892 A.1/A.2: a virama BEFORE a ZWNJ or ZWJ, or joining letters on
+    both sides of a ZWNJ) has a non-ASCII character before it — and only that is certain: after a virama the
+    joiner may end the label or precede an ASCII letter (idna's valid_contextj admits 192 such shapes). A joiner
+    with an ASCII character before it, or leading, is never a name, and the binary would resolve and echo it. The
+    helper rules on the full context; this refuses the cheap certainty."""
+    return any(c in "\u200c\u200d" and (i == 0 or t[i - 1].isascii()) for i, c in enumerate(t))
 
 
 def normalize_domains(domains) -> list:

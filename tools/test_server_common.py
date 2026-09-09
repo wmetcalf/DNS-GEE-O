@@ -956,10 +956,10 @@ class Round36Tests(unittest.TestCase):
         for empty in ([","], [",,"], [" , "], ["", ","]):
             with self.assertRaises(server_common.EmptyBatch):
                 nd(empty)
-        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"], ["\u202emoc.live"], ["a\u200bb.com"], ["a\u2028b.com"], ["go\u200cogle.com"], ["\u200cab.com"], ["क्\u200dx.com"]):   # a bidi override, a zero-width space, a line separator: reflected verbatim by the binary   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
+        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"], ["\u202emoc.live"], ["a\u200bb.com"], ["a\u2028b.com"], ["go\u200cogle.com"], ["\u200cab.com"], ["goo\u200c.com"], ["\u200cग.example"], ["\u200c"]):   # a joiner after an ASCII letter, leading, trailing after ASCII, leading before a non-ASCII letter, alone (never a 500)   # a bidi override, a zero-width space, a line separator: reflected verbatim by the binary   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
             with self.assertRaises(server_common.BadDomain):
                 nd(bad)
-        for ok in (["क्\u200d.example"], ["नामे\u200cई.duckdns.org"], ["क्\u200dष.example"]):   # a virama before the joiner (RFC 5892 A.1/A.2), a label-final ZWJ included: the helper rules on the full context
+        for ok in (["क्\u200d.example"], ["नामे\u200cई.duckdns.org"], ["क्\u200dष.example"], ["क्\u200dx.com"]):   # a virama before the joiner (RFC 5892 A.1/A.2): label-final or before an ASCII letter alike (idna admits 192 such shapes); the helper rules on the full context
             self.assertEqual(nd(ok), ok)
         with self.assertRaises(ValueError):   # 5000 NAMES, not 5000 entries: one entry of 6000 names is over
             server_common.check_batch(nd([",".join(f"d{i}.com" for i in range(6000))]))

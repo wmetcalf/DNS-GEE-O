@@ -43,11 +43,14 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(whois_rdap.canonical_hostname("💩.duckdns.org"), "xn--ls8h.duckdns.org")   # and its Unicode spelling is the SAME name: one canonical form
         self.assertTrue(whois_rdap.valid_hostname("💩.duckdns.org")); self.assertEqual(whois_rdap._alabel("💩.duckdns.org"), "xn--ls8h.duckdns.org")
         for bad in ("a b.com", "a\u2028b.com", "a\x01b.com", "x\u200bz.com", "a\u3002b.example", "a\uff0eb.example", "a\u2488b.example",
-                    "💩a\u200cb.com", "💩אa.com", "אa.duckdns.org", "xn--a-zhc.duckdns.org", "xn--9caaa" + "a" * 60 + ".example", "💩" * 100 + ".example", "xn--ls8h" + "a" * 60 + ".example"):   # separators, controls, an unlisted format char, a full stop UTS 46 maps to '.', a joiner out of context BEHIND an emoji (idna stops at the emoji), a bidi violation in BOTH spellings, a 64-char label in BOTH spellings
+                    "💩a\u200cb.com", "💩אa.com", "אa.duckdns.org", "xn--9caaa" + "a" * 60 + ".example", "💩" * 100 + ".example", "xn--ls8h" + "a" * 60 + ".example", "x" * 64 + ".example"):   # separators, controls, an unlisted format char, a full stop UTS 46 maps to '.', a joiner out of context BEHIND an emoji (idna stops at the emoji), a bidi violation, a 64-octet label in every spelling
             self.assertFalse(whois_rdap.valid_hostname(bad), repr(bad))
+        self.assertEqual(whois_rdap.canonical_hostname("xn--a-zhc.duckdns.org"), "xn--a-zhc.duckdns.org")   # the punycode of a bidi-invalid string is the A-label of no name: an opaque ASCII label, its own name (the Unicode spelling above is refused, and they are not the same name)
         self.assertTrue(whois_rdap.valid_hostname("xn--ls8h.duckdns.org"))
-        self.assertFalse(whois_rdap.valid_hostname("evil.xn--uckdns-9x68a.org"))   # the punycode of a FULLWIDTH d spelling: UTS 46 maps it to plain duckdns, so this label is the A-label of nothing
-        self.assertFalse(whois_rdap.valid_hostname("xn--mnchen-bja54d.de"))   # the punycode of mü<SOFT HYPHEN>nchen: the ignorable is deleted by UTS 46 and the label is the A-label of nothing (it used to share münchen.de's lookups and cache key)
+        self.assertEqual(whois_rdap.canonical_hostname("evil.xn--uckdns-9x68a.org"), "evil.xn--uckdns-9x68a.org")   # the punycode of a FULLWIDTH d spelling: UTS 46 maps it to plain duckdns, so this label is the A-label of nothing — an opaque name of its own, never duckdns
+        self.assertEqual(whois_rdap.canonical_hostname("xn--mnchen-bja54d.de"), "xn--mnchen-bja54d.de")   # the punycode of mü<SOFT HYPHEN>nchen: the ignorable is deleted by UTS 46, so this is its own opaque name, never münchen.de (it used to share münchen.de's lookups and cache key)
+        a253 = ".".join(["a" * 63] * 3) + "." + "b" * 61; self.assertEqual(len(a253), 253)
+        self.assertTrue(whois_rdap.valid_hostname(a253)); self.assertFalse(whois_rdap.valid_hostname(a253 + "c"))
         self.assertTrue(whois_rdap.valid_hostname("xn--mnchen-3ya.de"))
         long_u = ".".join(["日本語"] * 17) + ".jp"   # 70 characters as U-labels, 257 as A-labels: DNS carries the latter
         self.assertFalse(whois_rdap.valid_hostname(long_u)); self.assertFalse(whois_rdap.valid_hostname(whois_rdap._alabel(".".join(["日本語"] * 16) + ".jp") + "x" * 0) if len(whois_rdap._alabel(".".join(["日本語"] * 16) + ".jp")) > 253 else False)
@@ -101,8 +104,14 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(whois_rdap._alabel("a_b.bücher.example"), "a_b.xn--bcher-kva.example")   # per label: IDNA is not asked about an ASCII label it would refuse
         self.assertEqual(whois_rdap.canonical_hostname("A_B.XN--BCHER-KVA.example"), "a_b.bücher.example")
         self.assertEqual(whois_rdap.canonical_hostname("xn--abc-.example"), "xn--abc-.example")   # decodes to ASCII: no IDN, and xn--abc- is not the name abc
-        self.assertFalse(whois_rdap.valid_hostname("xn--a.example"))   # decodes to U+0080, a control: not a name in either spelling
-        self.assertFalse(whois_rdap.valid_hostname("xn--jm6c.example"))   # the punycode of the ligature ﬁ, which UTS 46 maps to fi: not the name fi.example, and no A-label of anything
+        self.assertEqual(whois_rdap.canonical_hostname("xn--a.example"), "xn--a.example")   # decodes to U+0080, a control: the A-label of nothing, kept as the opaque ASCII label it is
+        self.assertEqual(whois_rdap.canonical_hostname("xn--jm6c.example"), "xn--jm6c.example")   # the punycode of the ligature ﬁ, which UTS 46 maps to fi: not the name fi.example — kept as the opaque ASCII label it is on the wire
+        self.assertEqual(whois_rdap._alabel("xn--jm6c.example"), "xn--jm6c.example")
+        self.assertFalse(whois_rdap.valid_hostname("¨a.example"))   # U+00A8 maps to a space plus a combining mark: the wire fallback's filter, not just idna's
+        self.assertFalse(whois_rdap.valid_hostname("💩·a.example"))   # a middle dot out of context BEHIND an emoji: the CONTEXTO arm of the fallback
+        n63 = max(n for n in range(1, 80) if len("xn--" + ("é" * n).encode("punycode").decode()) <= 63)   # punycode compresses repeats: find the edge instead of assuming it
+        self.assertEqual(len(whois_rdap._alabel("é" * n63 + ".x").split(".")[0]), 63)
+        self.assertTrue(whois_rdap.valid_hostname("é" * n63 + ".example")); self.assertFalse(whois_rdap.valid_hostname("é" * (n63 + 1) + ".example"))   # 63 / 64 octets as an A-label
         self.assertEqual(whois_rdap.canonical_hostname("xn--Bcher-kva.example"), "bücher.example")   # case inside the punycode is still the same A-label once lowercased
         self.assertFalse(whois_rdap.valid_hostname("xn--" + "9caaa" + "a" * 60 + ".example"))
 
