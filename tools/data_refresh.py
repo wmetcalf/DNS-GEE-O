@@ -250,6 +250,7 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
         r.ping()
     except Exception as exc:
         log(f"Redis connection failed: {exc}")
+        FAILURES.append("redis-connect")
         return
 
     import json as jsonmod
@@ -433,6 +434,7 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
             + (f", {len(absent)} ABSENT ({', '.join(k.split(':', 1)[1] for k in absent)})" if absent else ""))
     except Exception as exc:
         log(f"Redis pipeline failed: {exc}")
+        FAILURES.append("redis-pipeline")
         # Clean up staging keys on failure
         for staging_key, _ in rename_pairs:
             r.delete(staging_key)
@@ -478,6 +480,7 @@ def refresh_geoip(refresh_hours):
                         FAILURES.append("geoip_fetch")
                 except subprocess.TimeoutExpired:
                     log(f"GeoIP refresh exceeded {budget}s; terminating it")
+                    FAILURES.append("geoip_fetch")
             finally:
                 # ALSO on SystemExit/KeyboardInterrupt (the SIGTERM handler raises SystemExit, which
                 # `except Exception` never sees): never leave the child downloading on its own
@@ -490,6 +493,7 @@ def refresh_geoip(refresh_hours):
                         proc.wait()
     except Exception as exc:
         log(f"GeoIP refresh failed: {exc}")
+        FAILURES.append("geoip_fetch")
 
 
 def main():
@@ -528,9 +532,9 @@ def main():
         data_dir = os.path.dirname(lolfsaas_path) or "/app/data"
         refresh_signals(redis_url, tranco_tier, data_dir, effective_hours, lolfsaas_path=lolfsaas_path, psl_path=psl_path)
 
-    if FAILURES:   # everything that could run has run; the status says the run was not whole (the supervisor's forced-refresh marker depends on it)
+    if FAILURES:   # everything that could run has run; the status says the run was not whole
         log(f"refresh completed with {len(FAILURES)} failure(s): {', '.join(FAILURES)}")
-        return 2
+        return 3 if "geoip_fetch" in FAILURES else 2   # 3: GeoLite2 was NOT refreshed (the supervisor's once-per-wave force marker keys on it); 2: other failures
     return 0
 
 

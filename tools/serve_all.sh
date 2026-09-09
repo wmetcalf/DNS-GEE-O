@@ -259,7 +259,7 @@ startup_refresh() {  # the initial data_refresh.py run (under the lock); with DN
   # run that SUCCEEDS leaves a marker; a replica whose start predates that marker (it was already
   # waiting while a sibling forced) runs an ordinary refresh. A later start — a restart, the next
   # `up`, the single-container compose — is newer than the marker and forces again, as documented.
-  force="$FORCE"; geoip_force="${DNSGEEO_GEOIP_FORCE_DOWNLOAD:-}"
+  force="$FORCE"; geoip_force="$(bool_or "${DNSGEEO_GEOIP_FORCE_DOWNLOAD:-}" 0 DNSGEEO_GEOIP_FORCE_DOWNLOAD)"; [ "$geoip_force" = "1" ] || geoip_force=""   # a boolean, like geoip_fetch reads it: "false" must not count as forcing
   marker="$DATA_DIR/.forced-refresh"
   if { [ "$force" = "1" ] || [ -n "$geoip_force" ]; } && [ -f "$marker" ] && [ "$(stat -c %Y "$marker" 2>/dev/null || echo 0)" -ge "$START_TS" ]; then
     echo "a sibling replica's forced refresh finished after this replica started: running an ordinary refresh instead of forcing again" >&2
@@ -269,7 +269,9 @@ startup_refresh() {  # the initial data_refresh.py run (under the lock); with DN
   if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" python /app/tools/data_refresh.py || rc=$?
   else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD python /app/tools/data_refresh.py || rc=$?; fi
   [ "$rc" -eq 0 ] || echo "warning: initial data refresh failed (status $rc); continuing" >&2
-  if [ "$rc" -eq 0 ] && { [ "$force" = "1" ] || [ -n "$geoip_force" ]; }; then touch "$marker" 2>/dev/null; fi   # only a SUCCESSFUL forced run counts for the wave: a failed one must not deny the retry
+  # the marker exists to stop the GeoLite2 burst: a forced run counts for the wave unless GeoLite2 itself was NOT refreshed
+  # (exit 3). Lost lists (exit 2) do not withhold it — the siblings' ORDINARY refresh fetches whatever is missing anyway.
+  if [ "$rc" -ne 3 ] && { [ "$force" = "1" ] || [ -n "$geoip_force" ]; }; then touch "$marker" 2>/dev/null; fi
   return 0
 }
 startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); runs under the lock; rc 75 = lock not obtained
@@ -318,12 +320,13 @@ try:
 except Exception:
     sys.exit(2)
 sys.exit(0 if loaded else 1)" 2>/dev/null; }
+      UNREACHABLE_WAIT="$(num_or "${DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S:-60}" 60 DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S)"   # validated like every numeric knob: a typo must not turn the wait off
       waited=0; said=""; unreachable=0
       while :; do
         signals_loaded && rc=0 || rc=$?   # (set -e: the status must be captured in a list)
         [ "$rc" -eq 0 ] && break          # loaded
         if [ "$rc" -ne 1 ]; then          # cannot ask (unreachable, no client): redis is usually still starting on the same `up` — give it a bounded moment, then bind rather than guess
-          unreachable=$((unreachable + 5)); [ "$unreachable" -lt "${DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S:-60}" ] || { echo "warning: redis could not be asked for ${unreachable}s; binding the API without waiting for a signal load" >&2; break; }
+          unreachable=$((unreachable + 5)); [ "$unreachable" -lt "$UNREACHABLE_WAIT" ] || { echo "warning: redis could not be asked for ${unreachable}s; binding the API without waiting for a signal load" >&2; break; }
         else unreachable=0; fi
         [ -n "$said" ] || { echo "waiting for the first signal load (redis holds no signal sets yet; up to ${LOCK_WAIT}s) before binding the API" >&2; said=1; }
         kill -0 "$INIT_BG_PID" 2>/dev/null || break   # the queued work ended (or was killed): nothing more will load it now

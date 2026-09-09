@@ -149,15 +149,17 @@ def run_dnsgeeo(
         args += ["--check-malicious"]
     elif check_malicious is False:
         args += ["--check-malicious=false"]
-    if doh is True:
-        args += ["--doh"]
-    elif doh is None and os.getenv("DNSGEEO_DOH") == "true":
-        args += ["--doh"]
+    # ALWAYS explicit: the binary takes its own default for these two from DNSGEEO_DOH/DNSGEEO_SIGNALS
+    # (the literal "true"), so an omitted flag was the container-wide setting and a request's
+    # explicit false could never win — under DoH, a caller's own --dns without a DoH mapping made
+    # the binary exit 2 and the API answer 500. The env is read here with the one boolean rule.
+    if doh is None:
+        doh = env_bool("DNSGEEO_DOH")
+    args += ["--doh=true" if doh else "--doh=false"]
 
-    if signals is True:
-        args += ["--signals"]
-    elif signals is None and env_bool("DNSGEEO_SIGNALS"):
-        args += ["--signals"]
+    if signals is None:
+        signals = env_bool("DNSGEEO_SIGNALS")
+    args += ["--signals=true" if signals else "--signals=false"]
 
     city_db = _existing_path(city_db or _default_city_db())
     asn_db = _existing_path(asn_db or _default_asn_db())

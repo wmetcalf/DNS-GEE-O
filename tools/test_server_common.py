@@ -29,7 +29,7 @@ class RunDNSGeeoTests(unittest.TestCase):
         )
 
         args = mock_run.call_args.args[0]
-        self.assertIn("--doh", args)
+        self.assertIn("--doh=true", args)   # always explicit: the binary would otherwise take the container-wide default
         dns_index = args.index("--dns")
         self.assertEqual(args[dns_index + 1], "https://dns.google/dns-query")
 
@@ -66,3 +66,30 @@ class RunBinaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BooleanKnobTests(unittest.TestCase):
+    """The one boolean rule (server_common.env_bool) and the explicit flag form: an omitted flag was
+    the container-wide setting, so a request's explicit false could never win."""
+
+    def test_env_bool_spellings(self):
+        import os
+        for raw, want in (("1", True), ("true", True), ("YES", True), (" on ", True), ("0", False), ("false", False), ("", False), ("maybe", False)):
+            os.environ["DNSGEEO_TEST_BOOL"] = raw
+            self.assertEqual(server_common.env_bool("DNSGEEO_TEST_BOOL"), want, raw)
+        os.environ.pop("DNSGEEO_TEST_BOOL")
+
+    def test_explicit_false_beats_env(self):
+        import os
+        from unittest.mock import patch
+        os.environ["DNSGEEO_DOH"] = "true"; os.environ["DNSGEEO_SIGNALS"] = "1"
+        try:
+            with patch("tools.server_common._run_binary", return_value=b"[]") as m:
+                server_common.run_dnsgeeo(["example.com"], doh=False, signals=False)
+                args = m.call_args.args[0]
+                self.assertIn("--doh=false", args); self.assertIn("--signals=false", args)
+                server_common.run_dnsgeeo(["example.com"])
+                args = m.call_args.args[0]
+                self.assertIn("--doh=true", args); self.assertIn("--signals=true", args)
+        finally:
+            os.environ.pop("DNSGEEO_DOH"); os.environ.pop("DNSGEEO_SIGNALS")
