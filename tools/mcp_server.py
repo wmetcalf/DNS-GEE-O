@@ -5,10 +5,10 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
+    from tools.server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_binary_config, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                      run_dnsgeeo, run_dnsgeeo_psl_private_list)
 except ImportError:
-    from server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
+    from server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_binary_config, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                run_dnsgeeo, run_dnsgeeo_psl_private_list)
 
 
@@ -80,6 +80,7 @@ def dnsgeeo_resolve(
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
     dns = normalize_dns(dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
     try:
+        check_binary_config()   # ALWAYS: a config file the binary refuses is the server's fault, said generically, before any guard or spawn
         check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
         check_doh_compatible(dns, doh)
     except BinaryConfigError as exc:   # the binary's config file is one it refuses: the server's fault, said generically to the caller

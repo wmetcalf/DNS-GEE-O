@@ -170,6 +170,8 @@ def _binary_config(key: str) -> Optional[str]:
             if "=" not in line:   # config_loader.go: "invalid config line N" -> exit 1
                 raise BinaryConfigError(f"the binary's config file {path} line {n} has no '='; the binary refuses to start on it")
             k, value = line.split("=", 1)
+            if not k.strip():   # config_loader.go: "invalid config key on line N" -> exit 1 (the loader's OTHER refusal)
+                raise BinaryConfigError(f"the binary's config file {path} line {n} has an empty key; the binary refuses to start on it")
             if k.strip().lower().replace("_", "-") == key:
                 v = value.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
@@ -177,6 +179,14 @@ def _binary_config(key: str) -> Optional[str]:
                 found = v.strip()   # LAST occurrence wins, as parseConfig's map assignment does (an appended override line)
         return found
     return None
+
+
+def check_binary_config() -> None:
+    """Refuse a request up front when the binary's config file is one it will exit on: _binary_config
+    walks the whole file (both of config_loader.go's refusals) whatever key is asked, so one read is the
+    check. Called at the top of both surfaces — the guards read the file only incidentally (a request
+    naming dns AND doh consulted it nowhere and got the generic 500 from a doomed binary)."""
+    _binary_config("dns")
 
 
 def _binary_config_doh() -> Optional[bool]:

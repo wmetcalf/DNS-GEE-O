@@ -11,12 +11,12 @@ from pydantic import BaseModel, Field
 try:
     from tools import server_common
     from tools.server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
-                                     check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
+                                     check_binary_config, check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
                                      run_dnsgeeo_psl_private_list)
 except ImportError:
     import server_common
     from server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
-                               check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
+                               check_binary_config, check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
                                run_dnsgeeo_psl_private_list)
 
 
@@ -90,6 +90,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     dns = normalize_dns(req.dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
     try:
+        check_binary_config()   # ALWAYS, not only when a guard happens to read the file: a config the binary refuses is the server's fault, said so
         check_dns_allowed(dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
         check_doh_compatible(dns, req.doh)
     except BinaryConfigError as exc:   # the guards read the binary's config file: one it refuses is the SERVER's fault, never the caller's

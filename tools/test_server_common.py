@@ -568,6 +568,21 @@ class Round36Tests(unittest.TestCase):
                     fn(domains=["example.com"])
                 self.assertIn("config file is invalid", str(cm.exception)); self.assertNotIn(d, str(cm.exception))
 
+    def test_a_config_file_the_binary_refuses_is_a_500_on_every_request_shape(self):
+        c = self._client()
+        with tempfile.TemporaryDirectory() as d:
+            for text in ("=8.8.8.8:53\n", "   = value\n"):   # the loader's OTHER refusal: an empty key
+                conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write(text)
+                with patch.object(server_common, "_config_paths", lambda: [conf]):
+                    with self.assertRaises(server_common.BinaryConfigError):
+                        server_common.default_dns()
+            conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write("garbage\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": "8.8.8.8:53", "DNSGEEO_DOH": "true"}):
+                with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    # a request naming BOTH dns and doh, with env defaults set: no guard reads the file — the explicit check does
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", "doh": True})
+                    self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
             self.assertIsNone(server_common.default_dns())

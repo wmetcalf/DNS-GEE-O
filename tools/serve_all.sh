@@ -6,7 +6,11 @@ API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
 TOOLS="$(cd "$(dirname "$0")" && pwd)"
 # the interpreter: `python` in the image (python:3.12-slim) and in a venv; stock Debian/Ubuntu has only `python3`,
 # and the README's local run failed with exit 127 three times over before this — DNSGEEO_PYTHON overrides
-PY="${DNSGEEO_PYTHON:-}"; [ -n "$PY" ] || { command -v python >/dev/null 2>&1 && PY=python || PY=python3; }   # the helpers live beside this script: /app/tools in the image, tools/ in a checkout (README's local run) — never a hardcoded /app
+PY="${DNSGEEO_PYTHON:-}"; [ -n "$PY" ] || { command -v python >/dev/null 2>&1 && PY=python || PY=python3; }
+# and the working directory is the checkout root: `-m uvicorn tools.api_server:app` imports `tools` from the CWD,
+# and server_common's defaults (./bin/dnsgeeo, ./tools/whois_rdap.py) are relative to it — run by absolute path from
+# anywhere else (a systemd unit with no WorkingDirectory, a home directory) the MCP server came up and the API never bound
+cd "$TOOLS/.." || exit 1   # the helpers live beside this script: /app/tools in the image, tools/ in a checkout (README's local run) — never a hardcoded /app
 . "$TOOLS/probe_host.sh"   # shared with docker's healthcheck (tools/healthcheck.sh)
 PROBE_HOST="$(probe_host "$API_HOST")"
 API_PORT="${DNSGEEO_API_PORT:-8080}"
