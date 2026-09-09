@@ -16,7 +16,7 @@ def setUpModule():
     _NO_HOST_CONFIG = _patch("tools.server_common._config_paths", lambda: [])
     _NO_HOST_CONFIG.start()
     # ... nor the host's DNSGEEO_* environment (an allowlist, an afraid-list path): tests that need one set it themselves
-    _NO_HOST_ENV = _patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("DNSGEEO_")}, clear=True)
+    _NO_HOST_ENV = _patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith(("DNSGEEO_", "GEOLITE2_"))}, clear=True)   # GEOLITE2_*: the binary's own flag defaults, read by the guard and the probe
     _NO_HOST_ENV.start()
 
 
@@ -744,7 +744,8 @@ class Round36Tests(unittest.TestCase):
         if not os.path.isfile(bin_path):
             self.skipTest(f"needs the built binary ({bin_path})")
         c = self._client()
-        with tempfile.TemporaryDirectory() as d, patch.object(server_common, "_default_dnsgeeo_bin", lambda: bin_path):
+        with tempfile.TemporaryDirectory() as d, patch.object(server_common, "_default_dnsgeeo_bin", lambda: bin_path), \
+             patch.dict(os.environ, {"HOME": d}):   # the REAL binary reads $HOME/.config/dnsgeeo/dnsgeeo.conf: never the host's
             conf = os.path.join(d, "dnsgeeo.conf")
             real_mmdb = os.path.join(os.path.dirname(bin_path), "..", "data", "GeoLite2-City.mmdb")
             mmdb = os.path.join(d, "ok.mmdb"); open(mmdb, "wb").write(b"\0" * 4096 + b"\xab\xcd\xefMaxMind.com" + b"{}")   # the marker, but no metadata the reader accepts: the binary exits
@@ -787,11 +788,11 @@ class Round36Tests(unittest.TestCase):
             # never opened — a broken GEOLITE2_ASN_DB default fails the asn probe by name and nothing else
             open(conf, "w").write(f"lolfsaas-db={good}\n")
             seen = []
-            real_run = subprocess.run
-            def spy(args, **kw):
-                seen.append(list(args)); return real_run(args, **kw)
+            real_exec = server_common._exec_binary
+            def spy(args, env, timeout=None):
+                seen.append(list(args)); return real_exec(args, env, timeout)
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), \
-                 patch.object(server_common, "_DB_VERDICT", {}), patch("tools.server_common.subprocess.run", spy):
+                 patch.object(server_common, "_DB_VERDICT", {}), patch.object(server_common, "_exec_binary", spy):
                 with patch.dict(os.environ, {"GEOLITE2_ASN_DB": notdb}):
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500); self.assertIn("GEOLITE2_ASN_DB", r.json().get("detail", "") + " GEOLITE2_ASN_DB")
                 asn = [a for a in seen if f"--asn-db={notdb}" in a]
@@ -800,6 +801,23 @@ class Round36Tests(unittest.TestCase):
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)   # the default gone: the list alone is probed
                 lol = [a for a in seen if f"--lolfsaas-db={good}" in a]
                 self.assertTrue(lol and "--city-db=" in lol[0] and "--asn-db=" in lol[0], lol)
+            # the probe reads NO config file (--config /dev/null): a key the request flags (parallel=abc under {"parallel": 4}) is
+            # dead text to the request and must be to the probe too — and the verdict cached for the database must not carry it
+            open(conf, "w").write(f"lolfsaas-db={good}\nparallel=abc\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), patch.object(server_common, "_DB_VERDICT", {}):
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", "parallel": 4}).status_code, 200)
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)   # the file's parallel= IS parsed by this request
+                open(conf, "w").write(f"lolfsaas-db={good}\n")   # the operator repairs the file: the database's cached verdict was never poisoned
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+            # a probe is in flight to /health/deep (the resolve path's own runner), and bounded
+            slow = os.path.join(d, "slow.sh"); open(slow, "w").write("#!/bin/sh\nsleep 1\nexit 0\n"); os.chmod(slow, 0o755)
+            import threading
+            ages = []
+            with patch.object(server_common, "_default_dnsgeeo_bin", lambda: slow), patch.object(server_common, "_DB_VERDICT", {}):
+                t = threading.Thread(target=lambda: ages.append(server_common.oldest_inflight_age() if hasattr(server_common, "oldest_inflight_age") else max((time.monotonic() - v for v in server_common._INFLIGHT.values()), default=0.0)))
+                timer = threading.Timer(0.4, t.start); timer.start()
+                self.assertIsNone(server_common._probe_db("lolfsaas-db", good)); t.join(5)
+            self.assertTrue(ages and ages[0] > 0.2, ages)
             # cached per file version: the second request with the same file spawns no probe
             open(conf, "w").write(f"lolfsaas-db={good}\n")
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"):

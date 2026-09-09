@@ -241,18 +241,23 @@ def _probe_db(key: str, path: str) -> Optional[str]:
     that could fail for another reason flagged off, with the database as the only variable. A mirror of the
     Go side (MMDB metadata, json.Unmarshal's case-folding, duplicate keys, int64, BOM, invalid UTF-8 ...) was
     a divergence a round; the binary's own verdict cannot diverge. ~10 ms, once per (path, mtime, size)."""
-    args = [_default_dnsgeeo_bin(), "--list", "127.0.0.1", "--dns", "127.0.0.1:53", "--doh=false", "--timeout-ms", "1",
+    # --config /dev/null: the probe must not read the config file at all — a key the REQUEST flags (parallel=abc under a
+    # request naming parallel) is dead text to the request's command line but was parsed by the probe, which then blamed
+    # the database and cached that under the database's identity, a verdict no config repair could clear
+    args = [_default_dnsgeeo_bin(), "--config", "/dev/null", "--list", "127.0.0.1", "--dns", "127.0.0.1:53", "--doh=false", "--timeout-ms", "1",
             "--whois=false", "--signals=false", "--check-malicious=false", "--output=", "--db-update-hours", "0"]
     for k, flag in _DB_FLAG.items():   # the OTHER two databases explicitly empty (the flag names the key, so neither the file's nor
         args.append(f"{flag}={path}" if k == key else f"{flag}=")   # the environment's value is opened): this database is the only variable
-    try:
-        r = subprocess.run(args, env=os.environ.copy(), capture_output=True, timeout=min(30.0, float(resolve_timeout())))
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    try:   # the resolve path's own runner: in-flight for /health/deep, its own process group, killed on the timeout, stderr in the log
+        _exec_binary(args, os.environ.copy(), timeout=min(30.0, float(resolve_timeout())))
+    except ResolveTimeout as exc:
         return f"the binary could not be probed with it ({exc})"
-    if r.returncode == 0:
-        return None
-    err = _redact(r.stderr.decode("utf-8", "replace")).strip().splitlines()
-    return f"the binary exits on it (rc={r.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
+    except OSError as exc:
+        return f"the binary could not be probed with it ({exc})"
+    except subprocess.CalledProcessError as exc:
+        err = _redact((exc.stderr or b"").decode("utf-8", "replace")).strip().splitlines()
+        return f"the binary exits on it (rc={exc.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
+    return None
 
 
 def _check_db(key: str, path: str, src: str) -> None:
@@ -386,7 +391,7 @@ def oldest_inflight_age() -> float:
         return max((now - t for t in _INFLIGHT.values()), default=0.0)
 
 
-def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
+def _exec_binary(args: List[str], env: Dict[str, str], timeout: Optional[float] = None) -> bytes:
     """Run the dnsgeeo binary in its OWN process group with the resolve timeout: on expiry the
     whole group is killed — the binary's whois/RDAP helper children included, which a plain
     check_output timeout left orphaned and still working — and ResolveTimeout is raised."""
@@ -396,7 +401,7 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
     try:
         proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
-            out, err = proc.communicate(timeout=resolve_timeout())
+            out, err = proc.communicate(timeout=timeout if timeout is not None else resolve_timeout())
             if err:   # the binary's (and its whois helper's) diagnostics used to reach the server log via an inherited stderr: keep that
                 sys.stderr.write("[dnsgeeo] " + _redact(err.decode("utf-8", "replace").rstrip()[-4000:]).replace("\n", "\n[dnsgeeo] ") + "\n")
                 sys.stderr.flush()
@@ -421,6 +426,9 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
         with _INFLIGHT_LOCK:
             _INFLIGHT.pop(key, None)
 
+
+
+_run_binary = _exec_binary   # the resolve path's name (tests stub it to keep the resolver off the network; the probe keeps the real one)
 
 def resolve_timeout() -> int:
     """DNSGEEO_RESOLVE_TIMEOUT_S (default 120): the wall-clock cap on one dnsgeeo binary run.
