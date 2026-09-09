@@ -102,7 +102,8 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
             try:   # the CALLER's doh against the server default: a client-side choice, answered 400 — not a misconfiguration and not an error log per request
                 check_doh_compatible(effective_dns(None), req.doh)
             except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: {exc}") from exc
+                # the check's text names the SERVER's default resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays out of the body
+                raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: turn it {'off' if req.doh else 'on'} or name an allowed resolver in dns") from exc
     try:
         results = run_dnsgeeo(
             domains=req.domains,
@@ -148,4 +149,4 @@ if __name__ == "__main__":
 
     host = os.getenv("DNSGEEO_API_HOST", "0.0.0.0")
     port = int(os.getenv("DNSGEEO_API_PORT", "8080"))
-    uvicorn.run("api_server:app", host=host, port=port, reload=False)
+    uvicorn.run(app, host=host, port=port)   # the object: an import string breaks `python -m tools.api_server` (README's local run), where api_server is not top-level

@@ -109,7 +109,7 @@ def dnsgeeo_resolve(
             doh=doh,
             signals=signals,
         )
-    except RuntimeError as exc:
+    except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
         raise ValueError(_failed(exc)) from None
     return {"results": results}
 
@@ -128,7 +128,7 @@ def dnsgeeo_psl_private_list() -> Dict[str, Any]:
     """
     try:
         entries = run_dnsgeeo_psl_private_list()
-    except RuntimeError as exc:
+    except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
         raise ValueError(_failed(exc)) from None
     return {"results": entries}
 

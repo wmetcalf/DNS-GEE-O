@@ -9,3 +9,4 @@ python-whois==0.9.5
 publicsuffixlist>=1.0.2
 redis==5.2.1
 uvicorn==0.35.0
+beautifulsoup4   # tools/scrape_afraid_registry.py (and its tests: without it CI skipped every scraper test)

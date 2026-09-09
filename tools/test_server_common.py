@@ -452,7 +452,11 @@ class Round36Tests(unittest.TestCase):
             with patch("tools.server_common._run_binary", return_value=b"[]"):
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
                 r = c.post("/resolve", json={"domains": ["example.com"], "doh": False})
-        self.assertEqual(r.status_code, 400); self.assertIn("doh=false", r.json()["detail"])
+        self.assertEqual(r.status_code, 400); self.assertIn("doh=false", r.json()["detail"]); self.assertNotIn("dns.google", r.json()["detail"])
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "internal-dns.corp.example:53", "DNSGEEO_DEFAULT_DNS": "internal-dns.corp.example:53"}):
+            os.environ.pop("DNSGEEO_DOH", None)
+            r = c.post("/resolve", json={"domains": ["example.com"], "doh": True})
+        self.assertEqual(r.status_code, 400); self.assertNotIn("internal-dns", r.text)   # the SERVER's resolver never reaches the body
         try:
             from tools import mcp_server
         except Exception as exc:  # noqa: BLE001
@@ -478,6 +482,17 @@ class Round36Tests(unittest.TestCase):
             server_common.check_dns_allowed("8.8.8.8:53, ")
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
+
+    def test_mcp_hides_a_spawn_failure_too(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with patch("tools.mcp_server.run_dnsgeeo", side_effect=FileNotFoundError(2, "No such file or directory", "/nonexistent/secret-path/dnsgeeo")):
+            with self.assertRaises(ValueError) as cm:
+                fn(domains=["example.com"])
+        self.assertEqual(str(cm.exception), "dnsgeeo failed; see the server log")
 
     def test_mcp_hides_the_binary_stderr(self):
         try:
