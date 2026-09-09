@@ -246,5 +246,24 @@ class DefaultDnsAndBoundsTests(unittest.TestCase):
             self.assertEqual(client.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
 
 
+class UnkillableChildTests(unittest.TestCase):
+    def test_timeout_frees_the_thread_even_if_the_child_never_exits(self):
+        """A child in uninterruptible sleep survives SIGKILL: the post-kill drain must be bounded."""
+        from unittest.mock import patch
+        class Fake:
+            pid = 424242; returncode = None
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired("dnsgeeo", timeout)   # never returns output, killed or not
+        os.environ["DNSGEEO_RESOLVE_TIMEOUT_S"] = "1"
+        try:
+            t0 = time.monotonic()
+            with patch("tools.server_common.subprocess.Popen", return_value=Fake()), patch("tools.server_common.os.killpg"):
+                with self.assertRaises(server_common.ResolveTimeout):
+                    server_common._run_binary(["dnsgeeo"], dict(os.environ))
+            self.assertLess(time.monotonic() - t0, 30)   # 1 s timeout + a 10 s bounded drain, not forever
+        finally:
+            os.environ.pop("DNSGEEO_RESOLVE_TIMEOUT_S")
+
+
 if __name__ == "__main__":
     unittest.main()

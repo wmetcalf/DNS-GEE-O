@@ -152,7 +152,11 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            _, err = proc.communicate()   # drain what the binary said before it wedged: that is the diagnostic
+            try:
+                _, err = proc.communicate(timeout=10)   # drain what the binary said before it wedged: that is the diagnostic
+            except subprocess.TimeoutExpired:   # a child in uninterruptible sleep (D state) survives SIGKILL: free THIS thread anyway
+                err = b""
+                sys.stderr.write(f"[dnsgeeo] pid {proc.pid} did not exit after SIGKILL (uninterruptible?); abandoning it\n"); sys.stderr.flush()
             if err:
                 sys.stderr.write("[dnsgeeo] " + _redact(err.decode("utf-8", "replace").rstrip()[-4000:]).replace("\n", "\n[dnsgeeo] ") + "\n")
                 sys.stderr.flush()
