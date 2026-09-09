@@ -218,9 +218,9 @@ def check_binary_config(flagged: FrozenSet[str] = frozenset()) -> None:
     _binary_config("dns", flagged=flagged)
     if "psl-private-list" in flagged:
         return
-    for key, env, kind, own in (("city-db", "GEOLITE2_CITY_DB", "mmdb", _default_city_db),
-                                ("asn-db", "GEOLITE2_ASN_DB", "mmdb", _default_asn_db),
-                                ("lolfsaas-db", "DNSGEEO_LOLFSAAS_DB", "json", _default_lolfsaas_db)):
+    for key, env, own in (("city-db", "GEOLITE2_CITY_DB", _default_city_db),
+                          ("asn-db", "GEOLITE2_ASN_DB", _default_asn_db),
+                          ("lolfsaas-db", "DNSGEEO_LOLFSAAS_DB", _default_lolfsaas_db)):
         if key in flagged:
             v, src = _existing_path(own()), f"the server's {key} (DNSGEEO_{key.upper().replace('-', '_')})"
         else:
@@ -228,70 +228,54 @@ def check_binary_config(flagged: FrozenSet[str] = frozenset()) -> None:
             if v is None:
                 v, src = os.environ.get(env, ""), env   # main.go:46-48: the flag DEFAULTS, read by the binary alone
         if v:
-            _check_db(kind, v, src)
+            _check_db(key, v, src)
 
 
-_MMDB_MARKER = b"\xab\xcd\xefMaxMind.com"   # the metadata marker every MMDB carries; the reader (maxminddb-golang reader.go) takes the LAST one in the whole file
-_DB_OK: Dict[str, tuple] = {}   # path -> (mtime_ns, size): a database that passed, so a 56 MB MMDB or the LOLFSaaS list is not re-read per request
+_DB_FLAG = {"city-db": "--city-db", "asn-db": "--asn-db", "lolfsaas-db": "--lolfsaas-db"}
+_DB_VERDICT: Dict[tuple, Optional[str]] = {}   # (key, path, mtime_ns, size) -> None (the binary opened it) or why it exits; one probe per file version
+_DB_PROBE_LOCK = threading.Lock()
 
 
-def _lolfsaas_shape_ok(entries) -> bool:
-    """What json.Unmarshal into []lolfsaasEntry accepts: a list of objects whose known fields have the struct's
-    types (a null is the zero value; a number in a string field, a string in the domains list, a non-object
-    abuse is an error). Unknown keys are ignored, as Go ignores them."""
-    if entries is None:
-        return True   # a top-level null is a nil slice to Go: the binary runs with no list
-    if not isinstance(entries, list):
-        return False
-    for e in entries:
-        if e is None:
-            continue   # a null entry is the zero struct, no error
-        if not isinstance(e, dict):
-            return False
-        for k in ("name", "category"):
-            if e.get(k) is not None and not isinstance(e[k], str):
-                return False
-        if e.get("domains") is not None and not (isinstance(e["domains"], list) and all(x is None or isinstance(x, str) for x in e["domains"])):
-            return False   # (a null domain is the empty string to Go)
-        if e.get("abuse") is not None:
-            if not isinstance(e["abuse"], dict):
-                return False
-            for k in ("phishing", "c2", "exfil", "payload", "creds"):   # LOLFSaaSAbuse: int fields (a bool, a float or a string is an error to Go)
-                v = e["abuse"].get(k)
-                if v is not None and (not isinstance(v, int) or isinstance(v, bool)):
-                    return False
-    return True
+def _probe_db(key: str, path: str) -> Optional[str]:
+    """Ask the BINARY whether it can open this database: one resolve of an IP literal (no lookup), everything
+    that could fail for another reason flagged off, with the database as the only variable. A mirror of the
+    Go side (MMDB metadata, json.Unmarshal's case-folding, duplicate keys, int64, BOM, invalid UTF-8 ...) was
+    a divergence a round; the binary's own verdict cannot diverge. ~10 ms, once per (path, mtime, size)."""
+    args = [_default_dnsgeeo_bin(), "--list", "127.0.0.1", "--dns", "127.0.0.1:53", "--doh=false", "--timeout-ms", "1",
+            "--whois=false", "--signals=false", "--check-malicious=false", "--output=", "--db-update-hours", "0", _DB_FLAG[key], path]
+    try:
+        r = subprocess.run(args, env=os.environ.copy(), capture_output=True, timeout=min(30.0, float(resolve_timeout())))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"the binary could not be probed with it ({exc})"
+    if r.returncode == 0:
+        return None
+    err = _redact(r.stderr.decode("utf-8", "replace")).strip().splitlines()
+    return f"the binary exits on it (rc={r.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
 
 
-def _check_db(kind: str, path: str, src: str) -> None:
-    """Refuse a database the binary exits on: main.go opens the two MMDBs (geoip2.Open: missing, unreadable or
-    not an MMDB -> "DB error", exit 1) and LoadLOLFSaaSDB reads the JSON into a LIST (a missing file is nil, fine;
-    unreadable, a directory, or anything but a JSON array -> exit 1). The server's own missing databases are
-    dropped before they become flags (_existing_path), so a path reaching here is meant to be used."""
-    if kind == "json" and not os.path.exists(path):
+def _check_db(key: str, path: str, src: str) -> None:
+    """Refuse a database the binary exits on. A missing LOLFSaaS file is nil to it (fine); a missing MMDB, or a
+    file it cannot open or parse, is exit 1 on every resolve. The cheap refusals are named here (not a file,
+    unreadable); everything else is the binary's own verdict (_probe_db), cached by the file's identity."""
+    if key == "lolfsaas-db" and not os.path.exists(path):
         return   # os.IsNotExist -> nil, nil: the binary runs without the list
     if not os.path.isfile(path):
         raise BinaryConfigError(f"{src}={path} is not a file; the binary exits on it")
     try:
+        with open(path, "rb"):
+            pass
         st = os.stat(path)
-        if _DB_OK.get(path) == (st.st_mtime_ns, st.st_size):
-            return   # every in-repo rewriter replaces the file (cp, mkstemp+rename): the identity moves with the content
-        with open(path, "rb") as fh:
-            if kind == "mmdb":
-                found = False
-                if st.st_size:
-                    import mmap
-                    with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:   # the WHOLE file, as the reader's LastIndex does: a 128 KiB window refused a padded MMDB the binary ran with
-                        found = mm.rfind(_MMDB_MARKER) != -1
-                if not found:
-                    raise BinaryConfigError(f"{src}={path} is not an MMDB database (no MaxMind metadata marker); the binary exits on it (DB error)")
-            elif not _lolfsaas_shape_ok(json.loads(fh.read())):
-                raise BinaryConfigError(f"{src}={path} is not a JSON list of LOLFSaaS entries (objects with string name/category, a domains list of strings, an abuse object); the binary exits on it (LOLFSaaS DB error)")
-        _DB_OK[path] = (st.st_mtime_ns, st.st_size)
     except OSError as exc:
         raise BinaryConfigError(f"{src}={path} cannot be read ({exc.strerror}); the binary exits on it") from exc
-    except ValueError as exc:   # json: not JSON at all
-        raise BinaryConfigError(f"{src}={path} is not JSON ({exc}); the binary exits on it (LOLFSaaS DB error)") from exc
+    ident = (key, path, st.st_mtime_ns, st.st_size)
+    with _DB_PROBE_LOCK:   # one probe per new file version, not one per concurrent request
+        if ident not in _DB_VERDICT:
+            if len(_DB_VERDICT) >= 64:
+                _DB_VERDICT.clear()
+            _DB_VERDICT[ident] = _probe_db(key, path)
+        verdict = _DB_VERDICT[ident]
+    if verdict:
+        raise BinaryConfigError(f"{src}={path}: {verdict}")
 
 
 def _binary_config_doh() -> Optional[bool]:

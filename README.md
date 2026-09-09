@@ -496,7 +496,7 @@ See `examples/dnsgeeo.conf` for a reusable baseline and `examples/mon-colispicku
   mon-colispickup.com
 ```
 
-It also demonstrates enabling automatic GeoLite2 refreshes every 24 hours by setting `maxmind-license-key` and `db-update-hours`. The REST/MCP servers never run that auto-update (they pass `--db-update-hours 0` and `--output=` on every request: the server's own data refresh owns the databases, and the JSON must reach stdout); a `city-db=`/`asn-db=` line in the config must name an existing file or every `/resolve` is refused as a server misconfiguration, as the binary would exit on it. Hosts (from `--list` or positional args) must still be supplied on the CLI so configs can be shared safely.
+It also demonstrates enabling automatic GeoLite2 refreshes every 24 hours by setting `maxmind-license-key` and `db-update-hours`. The REST/MCP servers never run that auto-update (they pass `--db-update-hours 0` and `--output=` on every request: the server's own data refresh owns the databases, and the JSON must reach stdout); a `city-db=`/`asn-db=`/`lolfsaas-db=` line (or the `GEOLITE2_*`/`DNSGEEO_LOLFSAAS_DB` defaults) must name a database the binary can open, or every `/resolve` is refused as a server misconfiguration: the server asks the binary once per file version rather than exiting on every request. Hosts (from `--list` or positional args) must still be supplied on the CLI so configs can be shared safely.
 
 ## Output Format
 

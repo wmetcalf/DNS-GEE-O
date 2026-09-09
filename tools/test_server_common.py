@@ -711,39 +711,6 @@ class Round36Tests(unittest.TestCase):
                 a = rb.call_args.args[0]; self.assertIn("--output=", a); self.assertEqual(a[a.index("--db-update-hours") + 1], "0")
                 self.assertEqual(c.get("/psl-private-list").status_code, 200); self.assertIn("--output=", rb.call_args.args[0])
             # a database the file names must exist: main.go opens it for a resolve ("DB error", exit 1) but never for the PSL list
-            # every database the binary will open must be one it can: geoip2.Open wants a readable MMDB (the MaxMind marker in
-            # the last 128 KiB), LoadLOLFSaaSDB a readable JSON LIST (a missing one is fine) — from the file, from the
-            # GEOLITE2_*/DNSGEEO_LOLFSAAS_DB defaults main.go reads, or the server's own DNSGEEO_* path once it is a flag
-            mmdb = os.path.join(d, "ok.mmdb"); open(mmdb, "wb").write(b"\0" * 4096 + b"\xab\xcd\xefMaxMind.com" + b"{}")
-            notdb = os.path.join(d, "not.mmdb"); open(notdb, "wb").write(b"\0" * 4096)
-            unreadable = os.path.join(d, "secret.mmdb"); open(unreadable, "wb").write(b"\xab\xcd\xefMaxMind.com"); os.chmod(unreadable, 0)
-            lst = os.path.join(d, "l.json"); open(lst, "w").write("[]"); obj = os.path.join(d, "o.json"); open(obj, "w").write("{}"); bad = os.path.join(d, "b.json"); open(bad, "w").write("nope")
-            nums = os.path.join(d, "n.json"); open(nums, "w").write("[1, 2]")   # a list, but json.Unmarshal into []lolfsaasEntry wants objects
-            typed = os.path.join(d, "t.json"); open(typed, "w").write('[{"name": 1}]'); abuse = os.path.join(d, "a.json"); open(abuse, "w").write('[{"name": "x", "abuse": {"c2": "high"}}]'); good = os.path.join(d, "g.json"); open(good, "w").write('[{"name": "x", "category": "c", "domains": ["a.com"], "abuse": {}, "extra": 1}, {"name": null}]')
-            nulls = os.path.join(d, "nulls.json"); open(nulls, "w").write('[null, {"name": "x", "domains": [null, "a.com"], "abuse": null}]')   # every null is a zero value to Go
-            topnull = os.path.join(d, "topnull.json"); open(topnull, "w").write("null")   # a nil slice: the binary runs without the list
-            padded = os.path.join(d, "padded.mmdb"); open(padded, "wb").write(b"\xab\xcd\xefMaxMind.com" + b"\0" * (200 * 1024))   # the reader searches the WHOLE file (LastIndex), not a tail window
-            cases = [("city-db=/nonexistent/GeoLite2-City.mmdb\n", 500), (f"asn-db={notdb}\n", 500), (f"city-db={d}\n", 500), (f"city-db={mmdb}\n", 200), (f"asn-db={padded}\n", 200),
-                     (f"lolfsaas-db={obj}\n", 500), (f"lolfsaas-db={bad}\n", 500), (f"lolfsaas-db={d}\n", 500), (f"lolfsaas-db={lst}\n", 200), ("lolfsaas-db=/nonexistent/data.json\n", 200),
-                     (f"lolfsaas-db={nums}\n", 500), (f"lolfsaas-db={typed}\n", 500), (f"lolfsaas-db={abuse}\n", 500), (f"lolfsaas-db={good}\n", 200), (f"lolfsaas-db={nulls}\n", 200), (f"lolfsaas-db={topnull}\n", 200)]
-            if os.geteuid() != 0:
-                cases.append((f"city-db={unreadable}\n", 500))
-            for text, want in cases:
-                open(conf, "w").write(text)
-                with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
-                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
-                    self.assertEqual(r.status_code, want, (text, r.text))
-                    if want == 500:
-                        self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_not_called()
-                    self.assertEqual(c.get("/psl-private-list").status_code, 200, text)   # the PSL list opens none of them
-            open(conf, "w").write("dns=8.8.8.8:53\n")
-            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
-                with patch.dict(os.environ, {"GEOLITE2_CITY_DB": notdb}):   # no config line at all: the flag default main.go reads from the environment
-                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500); rb.assert_not_called()
-                with patch.dict(os.environ, {"DNSGEEO_CITY_DB": notdb}):   # the server's own path becomes the flag: judged too, by name
-                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500); rb.assert_not_called()
-                with patch.dict(os.environ, {"DNSGEEO_CITY_DB": d}):   # a directory is dropped like a missing file (optional enrichment), never passed as a flag
-                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200); self.assertNotIn("--city-db", rb.call_args.args[0])
             open(conf, "w").write("pretty=yes\n")   # the PSL surfaces judge THEIR command line: --pretty is never passed by the REST route
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_not_called()
@@ -768,6 +735,60 @@ class Round36Tests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("/health", open(out).read())   # the stub interpreter was the one invoked, with the probe
             self.assertEqual(subprocess.run(["sh", "-n", os.path.join(os.path.dirname(__file__), "healthcheck.sh")]).returncode, 0)
+
+    def test_databases_are_judged_by_the_binary_itself(self):
+        # every database the binary will open is probed with the BINARY (one IP-literal resolve, cached per file version):
+        # a mirror of geoip2.Open / json.Unmarshal diverged a round (MMDB metadata, key case, duplicate keys, int64, a BOM,
+        # invalid UTF-8). CI builds bin/dnsgeeo before pytest; DG_TEST_BIN names another build
+        bin_path = os.environ.get("DG_TEST_BIN") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "dnsgeeo")
+        if not os.path.isfile(bin_path):
+            self.skipTest(f"needs the built binary ({bin_path})")
+        c = self._client()
+        with tempfile.TemporaryDirectory() as d, patch.object(server_common, "_default_dnsgeeo_bin", lambda: bin_path):
+            conf = os.path.join(d, "dnsgeeo.conf")
+            real_mmdb = os.path.join(os.path.dirname(bin_path), "..", "data", "GeoLite2-City.mmdb")
+            mmdb = os.path.join(d, "ok.mmdb"); open(mmdb, "wb").write(b"\0" * 4096 + b"\xab\xcd\xefMaxMind.com" + b"{}")   # the marker, but no metadata the reader accepts: the binary exits
+            notdb = os.path.join(d, "not.mmdb"); open(notdb, "wb").write(b"\0" * 4096)
+            unreadable = os.path.join(d, "secret.mmdb"); open(unreadable, "wb").write(b"\xab\xcd\xefMaxMind.com"); os.chmod(unreadable, 0)
+            lst = os.path.join(d, "l.json"); open(lst, "w").write("[]"); obj = os.path.join(d, "o.json"); open(obj, "w").write("{}"); bad = os.path.join(d, "b.json"); open(bad, "w").write("nope")
+            nums = os.path.join(d, "n.json"); open(nums, "w").write("[1, 2]")
+            typed = os.path.join(d, "t.json"); open(typed, "w").write('[{"name": 1}]'); cased = os.path.join(d, "c.json"); open(cased, "w").write('[{"Name": 1}]')   # json.Unmarshal folds case
+            abuse = os.path.join(d, "a.json"); open(abuse, "w").write('[{"name": "x", "abuse": {"c2": "high"}}]'); big = os.path.join(d, "big.json"); open(big, "w").write('[{"name": "x", "abuse": {"c2": 9223372036854775808}}]')
+            good = os.path.join(d, "g.json"); open(good, "w").write('[{"name": "x", "category": "c", "domains": ["a.com"], "abuse": {}, "extra": 1}, {"name": null}]')
+            nulls = os.path.join(d, "nulls.json"); open(nulls, "w").write('[null, {"name": "x", "domains": [null, "a.com"], "abuse": null}]')
+            topnull = os.path.join(d, "topnull.json"); open(topnull, "w").write("null")
+            bom = os.path.join(d, "bom.json"); open(bom, "wb").write(b"\xef\xbb\xbf[]")   # json.loads strips a BOM, json.Unmarshal does not
+            latin = os.path.join(d, "latin.json"); open(latin, "wb").write(b'[{"name": "Caf\xe9"}]')   # Go substitutes U+FFFD and loads it
+            cases = [("city-db=/nonexistent/GeoLite2-City.mmdb\n", 500), (f"asn-db={notdb}\n", 500), (f"city-db={d}\n", 500), (f"city-db={mmdb}\n", 500),
+                     (f"lolfsaas-db={obj}\n", 500), (f"lolfsaas-db={bad}\n", 500), (f"lolfsaas-db={d}\n", 500), (f"lolfsaas-db={lst}\n", 200), ("lolfsaas-db=/nonexistent/data.json\n", 200),
+                     (f"lolfsaas-db={nums}\n", 500), (f"lolfsaas-db={typed}\n", 500), (f"lolfsaas-db={cased}\n", 500), (f"lolfsaas-db={abuse}\n", 500), (f"lolfsaas-db={big}\n", 500),
+                     (f"lolfsaas-db={good}\n", 200), (f"lolfsaas-db={nulls}\n", 200), (f"lolfsaas-db={topnull}\n", 200), (f"lolfsaas-db={bom}\n", 500), (f"lolfsaas-db={latin}\n", 200)]
+            if os.path.isfile(real_mmdb):
+                cases += [(f"city-db={real_mmdb}\n", 200), (f"city-db={real_mmdb}\nlolfsaas-db={real_mmdb}\n", 500)]   # the verdict is per (key, file): an MMDB is no JSON list
+            if os.geteuid() != 0:
+                cases.append((f"city-db={unreadable}\n", 500))
+            for text, want in cases:
+                open(conf, "w").write(text)
+                with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
+                    self.assertEqual(r.status_code, want, (text, r.text))
+                    if want == 500:
+                        self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_not_called()
+                    self.assertEqual(c.get("/psl-private-list").status_code, 200, text)   # the PSL list opens none of them
+            open(conf, "w").write("dns=8.8.8.8:53\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                with patch.dict(os.environ, {"GEOLITE2_CITY_DB": notdb}):   # no config line at all: the flag default main.go reads from the environment
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500); rb.assert_not_called()
+                with patch.dict(os.environ, {"DNSGEEO_CITY_DB": notdb}):   # the server's own path becomes the flag: judged too, by name
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500); rb.assert_not_called()
+                with patch.dict(os.environ, {"DNSGEEO_CITY_DB": d}):   # a directory is dropped like a missing file (optional enrichment), never passed as a flag
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200); self.assertNotIn("--city-db", rb.call_args.args[0])
+            # cached per file version: the second request with the same file spawns no probe
+            open(conf, "w").write(f"lolfsaas-db={good}\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"):
+                c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
+                with patch("tools.server_common._probe_db", side_effect=AssertionError("probed again")):
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
 
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
