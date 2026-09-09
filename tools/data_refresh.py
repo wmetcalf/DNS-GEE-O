@@ -39,6 +39,27 @@ def download_timeout() -> int:
         return 180
 
 
+def download_total_budget() -> int:
+    """DNSGEEO_DOWNLOAD_TOTAL_S (default 900): wall-clock cap on ONE download's body. The socket
+    timeout only bounds each recv, so a server that trickles bytes forever never trips it."""
+    raw = os.environ.get("DNSGEEO_DOWNLOAD_TOTAL_S", "").strip()
+    try:
+        return max(1, int(raw)) if raw else 900
+    except ValueError:
+        return 900
+
+
+def _copy_with_deadline(response, out, url, chunk=1 << 20):
+    deadline = time.monotonic() + download_total_budget()
+    while True:
+        buf = response.read1(chunk) if hasattr(response, "read1") else response.read(chunk)   # read1: one recv per call, so the deadline is checked between recvs
+        if not buf:
+            return
+        out.write(buf)
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S)")
+
+
 def download_url(url, dest_path):
     """Download a URL to a file atomically."""
     tmp_path = None
@@ -51,7 +72,7 @@ def download_url(url, dest_path):
         # own the descriptor FIRST: if urlopen raised before os.fdopen ran, the fd was leaked
         # (the temp unlinked but pinned as "(deleted)") once per failed download
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=download_timeout()) as response:
-            out.write(response.read())
+            _copy_with_deadline(response, out, url)
         os.chmod(tmp_path, 0o644)   # mkstemp is 0600; keep the file world-readable like before
         os.replace(tmp_path, dest_path)
         return True

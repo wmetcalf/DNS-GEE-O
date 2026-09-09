@@ -367,7 +367,8 @@ way, so `restart: unless-stopped` brings back a fresh one in both cases.
 
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
-- `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-download timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
+- `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-recv socket timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
+- `DNSGEEO_DOWNLOAD_TOTAL_S` (default 900) - wall-clock cap on one download's body, so a server that trickles bytes cannot hold a refresh forever
 - `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the container's own liveness probe of `/health`; booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
 - `DNSGEEO_STOP_GRACE_S` (default 6, so the drain plus teardown stays under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 20 with a 30 s `stop_grace_period`, both from `.env` (`DNSGEEO_STOP_GRACE_S` and `DNSGEEO_STOP_GRACE_PERIOD`) — raise the two together, about 10 s apart, and outside the compose only with a matching `docker run --stop-timeout`
 - `DNSGEEO_RESOLVE_TIMEOUT_S` (default 120) - wall-clock cap on one dnsgeeo binary run behind `/resolve`

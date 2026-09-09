@@ -45,7 +45,15 @@ def download_and_extract(edition_id, license_key, dest_path):
 
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=download_timeout()) as response, open(archive_path, "wb") as out_file:
-            out_file.write(response.read())
+            # chunked with a wall-clock cap: the socket timeout bounds each recv, not a trickle
+            deadline = time.monotonic() + max(1, int(os.environ.get("DNSGEEO_DOWNLOAD_TOTAL_S", "900") or "900"))
+            while True:
+                buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
+                if not buf:
+                    break
+                out_file.write(buf)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget")
         with tarfile.open(archive_path, "r:gz") as tar:
             tar.extractall(tmpdir)
         mmdb_path = None
