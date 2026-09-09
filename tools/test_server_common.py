@@ -823,7 +823,8 @@ class Round36Tests(unittest.TestCase):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
                 self.assertEqual(flaky["n"], 2)
-            # a probe KILLED by a signal (the OOM killer) judged nothing either: refused once, probed again next time
+            # a probe KILLED by a signal (the OOM killer, a segfaulting reader) judged nothing either — and its cause persists: remembered
+            # like a hang for the window, never cached as the binary's verdict, judged afresh once the window is over
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), patch.object(server_common, "_DB_VERDICT", {}), patch.object(server_common, "_DB_UNAVAILABLE", {}):
                 killed = {"n": 0}
                 def oom(args, env, timeout=None):

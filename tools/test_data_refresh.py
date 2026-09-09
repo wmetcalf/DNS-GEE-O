@@ -263,4 +263,10 @@ class SeedMtimeTests(unittest.TestCase):
             self.assertTrue(geoip_fetch.needs_refresh(dest, 96))   # a week old: refreshed
             future = time.time() + 30 * 86400; os.utime(dest, (future, future))
             self.assertTrue(geoip_fetch.needs_refresh(dest, 96))   # a future mtime is not "fresh": refreshed too
+            # the NEXT start, after that refresh replaced the copy: the seed (future-dated, so "newer" for good) was applied once
+            # already — the manifest records its hash — and must not be re-applied over the download, or every start re-seeds and re-downloads
+            os.utime(os.path.join(seed, "GeoLite2-City.mmdb"), (future, future)); open(dest, "wb").write(b"downloaded")
+            r = subprocess.run(["sh", "-c", f"GEOIP_SEED_DIR={seed} DATA_DIR={data}\n{fns}\nseed_db GeoLite2-City.mmdb {dest}"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(open(dest, "rb").read(), b"downloaded", r.stderr)
+            self.assertFalse(geoip_fetch.needs_refresh(dest, 96))   # converged: the download, stamped now, is fresh
 

@@ -239,9 +239,10 @@ _DB_PROBE_LOCK = threading.Lock()
 
 
 class _ProbeUnavailable(Exception):
-    """The probe could not RUN: not a verdict on the database, never cached as one. ``memo``: True for a hang (a
-    retry costs the full probe cap under the lock: remembered for _DB_UNAVAILABLE_S), False for a spawn failure
-    (a retry costs microseconds: the very next request probes again)."""
+    """The probe could not judge the database: not a verdict on it, never cached as one. ``memo``: True when a
+    retry would repeat the same cost or the same death (a hang costs the full probe cap under the lock; a signal
+    kill — a reader that segfaults on a truncated MMDB, the OOM killer — persists): remembered for
+    _DB_UNAVAILABLE_S. False for a spawn failure (a retry costs microseconds: the very next request probes again)."""
 
     def __init__(self, msg: str, memo: bool) -> None:
         super().__init__(msg)
@@ -294,7 +295,7 @@ def _check_db(key: str, path: str, src: str) -> None:
     with _DB_PROBE_LOCK:   # one probe per new file version, not one per concurrent request
         if ident not in _DB_VERDICT:
             recent = _DB_UNAVAILABLE.get(ident)
-            if recent and time.monotonic() - recent[0] < _DB_UNAVAILABLE_S:   # a probe just hung: refuse without another 30 s wait
+            if recent and time.monotonic() - recent[0] < _DB_UNAVAILABLE_S:   # a probe just hung or was killed: refuse without repeating it
                 raise BinaryConfigError(f"{src}={path}: {recent[1]} — that probe was {time.monotonic() - recent[0]:.0f}s ago; not probed again for {_DB_UNAVAILABLE_S:.0f}s "
                                         "(this request spawned nothing)")
             if len(_DB_VERDICT) >= 64:
@@ -302,7 +303,7 @@ def _check_db(key: str, path: str, src: str) -> None:
             try:
                 _DB_VERDICT[ident] = _probe_db(key, path)   # the binary's verdict, either way, is what gets cached
                 _DB_UNAVAILABLE.pop(ident, None)
-            except _ProbeUnavailable as exc:   # a probe that could not run says nothing about the file: refuse THIS request; remember a HANG briefly
+            except _ProbeUnavailable as exc:   # a probe that judged nothing says nothing about the file: refuse THIS request; remember a hang or a kill briefly
                 if exc.memo:
                     if len(_DB_UNAVAILABLE) >= 64:
                         _DB_UNAVAILABLE.clear()

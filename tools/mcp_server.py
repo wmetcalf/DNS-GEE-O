@@ -9,6 +9,7 @@ try:
     BinaryConfigError,
     BodyCap,
     MAX_BODY_BYTES,
+    ResolveTimeout,
     check_batch,
     check_binary_config,
     check_dns_allowed,
@@ -27,6 +28,7 @@ except ImportError:
         BinaryConfigError,
         BodyCap,
         MAX_BODY_BYTES,
+        ResolveTimeout,
         check_batch,
         check_binary_config,
         check_dns_allowed,
@@ -137,6 +139,8 @@ def dnsgeeo_resolve(
             raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
     try:
         results = run_dnsgeeo(domains=domains, **opts)
+    except ResolveTimeout as exc:   # the cap and its remedies are the caller's to read, as the REST 504 gives them
+        raise ValueError(str(exc)) from None
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
         raise ValueError(_failed(exc)) from None
     return {"results": results}

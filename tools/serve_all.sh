@@ -144,6 +144,8 @@ seed_db() {
   if [ -f "$2" ]; then
     have="$(sha256sum < "$2" | cut -d' ' -f1)"
     if [ "$have" = "$new" ]; then [ -n "$manifest" ] && [ "$recorded" != "$new" ] && record_image_hash "$n" "$new"; return 0; fi
+    [ "$new" = "$recorded" ] && return 0   # this seed was applied once already and the refresh has replaced it since: never re-applied, whatever
+    # the mtimes say (a seed stamped in the FUTURE by a skewed build host is "newer" for good: it re-seeded, and re-downloaded, every start)
     if [ "$have" != "$recorded" ] && [ ! "$GEOIP_SEED_DIR/$1" -nt "$2" ]; then
       return 0   # the volume's own copy (refreshed, or seeded before the record existed), and the seed is not newer
     fi
