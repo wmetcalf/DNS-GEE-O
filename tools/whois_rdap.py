@@ -463,41 +463,63 @@ def canonical_hostname(name):
 
 def _canonical_label(label):
     """Per label, because IDNA judges labels and an ASCII label is not IDNA's to judge: `a_b` (an SRV or DKIM
-    owner name) is a DNS name IDNA 2008 refuses, so ASCII labels are only lowercased; an xn-- label is decoded
-    to its U-label; a Unicode label goes through UTS 46 + IDNA 2008 and back."""
+    owner name) is a DNS name IDNA 2008 refuses, so ASCII labels are only lowercased. An xn-- label is decoded
+    and JUDGED EXACTLY AS its Unicode spelling would be — one name, one verdict, whichever spelling arrives."""
     if label.isascii():
         low = label.lower()
         if not low.startswith("xn--") or idna is None:
             return low
-        try:   # an xn-- label IDNA 2008 can read is compared as its U-label (the PSL's private rules are written in U-labels)
-            return idna.decode(low)
-        except (idna.IDNAError, UnicodeError):
-            return low   # one IDNA refuses (xn--ls8h, an emoji; a registrant's choice of leftmost label) is still an ASCII label on the wire: kept as it is, never a reason to void the name
+        try:
+            candidate = low[4:].encode("ascii").decode("punycode")
+        except (UnicodeError, ValueError):
+            return low   # not punycode at all: an ASCII label like any other, kept as it is
+        if candidate.isascii():
+            return low   # xn--a is NOT the name a: an xn-- label whose decode is ASCII is no IDN, kept as it is
+        return _judge_label(candidate)
     if idna is None:   # the stdlib codec is IDNA 2003 (faß.de -> fass.de, another registered name): refuse rather than mis-answer
         raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
+    return _judge_label(label)
+
+
+def _judge_label(ulabel):
+    """The one ruling for a Unicode label: its U-label when IDNA 2008 (after UTS 46 mapping) accepts it; the
+    A-label the wire carries when the ONLY objection is a disallowed codepoint (an emoji: xn--ls8h.la exists)
+    and every other rule still holds; otherwise not a name."""
     try:
-        return idna.decode(idna.encode(label, uts46=True).decode("ascii"))
-    except (idna.IDNAError, UnicodeError) as exc:
-        alabel = _wire_alabel(label, exc)   # a label IDNA 2008 disallows (an emoji) but the wire carries: its A-label IS the canonical form, the same one its xn-- spelling keeps
+        return idna.decode(idna.encode(ulabel, uts46=True).decode("ascii"))
+    except idna.InvalidCodepoint as exc:
+        alabel = _wire_alabel(ulabel)
         if alabel is None:
             raise ValueError(f"not an IDNA 2008 name: {exc}") from None
         return alabel
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
 
 
-def _wire_alabel(label, refusal):
-    """UTS 46 mapping then plain punycode, for a Unicode label IDNA 2008 refuses only because a codepoint is
-    DISALLOWED (an emoji: xn--ls8h for 💩 is a name the wire carries). A context refusal (a joiner or a middle
-    dot out of place) stays a refusal, and so does a mapping that yields a character the filter refuses
-    (U+00A8 maps to a space plus a combining mark). None means: not a name."""
-    if not isinstance(refusal, idna.InvalidCodepoint):
-        return None
+def _wire_alabel(label):
+    """UTS 46 mapping then plain punycode, for a label IDNA 2008 refuses only because a codepoint is DISALLOWED.
+    idna stops at the first disallowed codepoint, so the rules it never reached are applied here by hand, with
+    its own checkers: the joiners' and middle dot's context, no leading combining mark, the hyphen rule, bidi
+    (RFC 5893 — a Hebrew letter next to a Latin one is not a label, emoji or not), and 63 octets encoded. A
+    mapping that yields a character the filter refuses (U+00A8 maps to a space plus a combining mark) is none."""
+    from idna import core as _core
     try:
         mapped = idna.uts46_remap(label)
         if not mapped or mapped.isascii() or not all(c != "." and _hostname_char(c) for c in mapped):
             return None
-        return "xn--" + mapped.encode("punycode").decode("ascii")
+        _core.check_nfc(mapped); _core.check_hyphen_ok(mapped); _core.check_initial_combiner(mapped)
+        for pos, c in enumerate(mapped):
+            cp = ord(c)
+            if _core.intranges_contain(cp, _core.idnadata.codepoint_classes["CONTEXTJ"]) and not _core.valid_contextj(mapped, pos):
+                return None
+            if _core.intranges_contain(cp, _core.idnadata.codepoint_classes["CONTEXTO"]) and not _core.valid_contexto(mapped, pos):
+                return None
+        _core.check_bidi(mapped)
+        alabel = "xn--" + mapped.encode("punycode").decode("ascii")
+        return alabel if len(alabel) <= 63 else None
     except (idna.IDNAError, UnicodeError):
         return None
+
 
 
 # The codepoints IDNA 2008 admits only in context (RFC 5892 appendix A): the joiners ZWNJ/ZWJ (CONTEXTJ — a Persian
@@ -521,11 +543,13 @@ def _alabel_label(label):
         raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
     try:
         return idna.encode(label, uts46=True).decode("ascii")   # UTS 46 maps case and width first: plain IDNA 2008 refuses an uppercase Ü outright (Bücher.example); the joiners survive (non-transitional)
-    except (idna.IDNAError, UnicodeError) as exc:
-        alabel = _wire_alabel(label, exc)
+    except idna.InvalidCodepoint as exc:
+        alabel = _wire_alabel(label)
         if alabel is None:
             raise ValueError(f"not an IDNA 2008 name: {exc}") from None
         return alabel
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
 
 
 def _env_int(name, default):

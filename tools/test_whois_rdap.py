@@ -42,7 +42,8 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(whois_rdap.canonical_hostname("xn--ls8h.duckdns.org"), "xn--ls8h.duckdns.org")   # an xn-- label IDNA 2008 refuses (an emoji) stays as it is on the wire: not a reason to void the name
         self.assertEqual(whois_rdap.canonical_hostname("💩.duckdns.org"), "xn--ls8h.duckdns.org")   # and its Unicode spelling is the SAME name: one canonical form
         self.assertTrue(whois_rdap.valid_hostname("💩.duckdns.org")); self.assertEqual(whois_rdap._alabel("💩.duckdns.org"), "xn--ls8h.duckdns.org")
-        for bad in ("a b.com", "a\u2028b.com", "a\x01b.com", "x\u200bz.com", "a\u3002b.example", "a\uff0eb.example", "a\u2488b.example"):   # separators, controls, an unlisted format char, a full stop UTS 46 maps to '.': still refused
+        for bad in ("a b.com", "a\u2028b.com", "a\x01b.com", "x\u200bz.com", "a\u3002b.example", "a\uff0eb.example", "a\u2488b.example",
+                    "💩a\u200cb.com", "💩אa.com", "אa.duckdns.org", "xn--a-zhc.duckdns.org", "xn--9caaa" + "a" * 60 + ".example", "💩" * 100 + ".example", "xn--ls8h" + "a" * 60 + ".example"):   # separators, controls, an unlisted format char, a full stop UTS 46 maps to '.', a joiner out of context BEHIND an emoji (idna stops at the emoji), a bidi violation in BOTH spellings, a 64-char label in BOTH spellings
             self.assertFalse(whois_rdap.valid_hostname(bad), repr(bad))
         self.assertTrue(whois_rdap.valid_hostname("xn--ls8h.duckdns.org")); self.assertTrue(whois_rdap.valid_hostname("evil.xn--uckdns-9x68a.org"))
         with tempfile.TemporaryDirectory() as d:   # ONE cache key for the two spellings: the second run is a hit, one WHOIS query in all
@@ -94,6 +95,9 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(whois_rdap._alabel("example.com"), "example.com")
         self.assertEqual(whois_rdap._alabel("a_b.bücher.example"), "a_b.xn--bcher-kva.example")   # per label: IDNA is not asked about an ASCII label it would refuse
         self.assertEqual(whois_rdap.canonical_hostname("A_B.XN--BCHER-KVA.example"), "a_b.bücher.example")
+        self.assertEqual(whois_rdap.canonical_hostname("xn--abc-.example"), "xn--abc-.example")   # decodes to ASCII: no IDN, and xn--abc- is not the name abc
+        self.assertFalse(whois_rdap.valid_hostname("xn--a.example"))   # decodes to U+0080, a control: not a name in either spelling
+        self.assertFalse(whois_rdap.valid_hostname("xn--" + "9caaa" + "a" * 60 + ".example"))
 
     def test_rdap_url_is_encoded(self):
         seen = {}

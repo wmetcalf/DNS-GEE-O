@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import unicodedata
 import sys
 import time
 import threading
@@ -92,6 +93,14 @@ class BadDomain(ValueError):
 _DOMAIN_RE = re.compile(r"[^\s\x00-\x1f\x7f/\ud800-\udfff]+")   # argv-safe shape only (no NUL/control/DEL/space/slash, no lone surrogate — unencodable, it made the byte bound a 413 naming a codec); a leading '-' is refused below; IDN U-labels and odd labels pass, the size bounds are check_batch's and the WHOIS helper answers a non-hostname by name
 
 
+def _is_invisible(c: str) -> bool:
+    """A non-ASCII separator, control or format character (U+202E RIGHT-TO-LEFT OVERRIDE first among them) has no
+    place in a name and is REFLECTED: the binary echoes the domain verbatim into its JSON and a bidi override
+    renders '‮moc.live' as 'evil.com' in any bidi-aware terminal or log viewer. The joiners IDNA admits in context
+    (U+200C/U+200D, category Cf) are the exception: the WHOIS helper rules on their context."""
+    return not c.isascii() and c not in "\u200c\u200d" and unicodedata.category(c).startswith(("Z", "C"))
+
+
 def normalize_domains(domains) -> list:
     """The names AS THE BINARY WILL READ THEM: the list becomes one comma-joined --list argument that the
     binary splits on commas, trims and drops blanks — so validate the split names, not the entries.
@@ -108,7 +117,7 @@ def normalize_domains(domains) -> list:
             t = token.strip()
             if not t:
                 continue
-            if not _DOMAIN_RE.fullmatch(t) or t.startswith("-"):
+            if not _DOMAIN_RE.fullmatch(t) or t.startswith("-") or any(_is_invisible(c) for c in t):
                 raise BadDomain(f"not a domain name: {t[:80]!r}")
             names.append(t)
     if not names:
