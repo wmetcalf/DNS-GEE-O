@@ -10,12 +10,12 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import (MAX_BODY_BYTES, BodyCap, ResolveTimeout, check_batch, check_dns_allowed,
+    from tools.server_common import (MAX_BODY_BYTES, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
                                      check_doh_compatible, effective_dns, normalize_dns, run_dnsgeeo,
                                      run_dnsgeeo_psl_private_list)
 except ImportError:
     import server_common
-    from server_common import (MAX_BODY_BYTES, BodyCap, ResolveTimeout, check_batch, check_dns_allowed,
+    from server_common import (MAX_BODY_BYTES, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
                                check_doh_compatible, effective_dns, normalize_dns, run_dnsgeeo,
                                run_dnsgeeo_psl_private_list)
 
@@ -83,6 +83,8 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="city_db/asn_db are server-configured; they cannot be set per request")
     try:
         check_batch(req.domains)   # BYTES, as execve counts them
+    except EmptyBatch as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     dns = normalize_dns(req.dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them

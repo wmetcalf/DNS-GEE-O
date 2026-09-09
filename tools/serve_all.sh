@@ -409,10 +409,12 @@ while kill -0 "$API_PID" 2>/dev/null; do
       if [ "$FAILS" -ge "$HEALTH_FAILS_MAX" ]; then
         echo "error: REST API is not answering /health; ending it so the restart policy brings a fresh one" >&2
         kill_tree "$API_PID"   # the whole tree, deepest first — a bare kill of the parent orphans its children
-        sleep 5; kill -9 "$API_PID" 2>/dev/null || true
+        sleep 5 & wait $! || true   # BACKGROUND: a foreground sleep defers the TERM trap (the probe was moved off the foreground for the same reason)
+        kill -9 "$API_PID" 2>/dev/null || true
         wait "$API_PID" 2>/dev/null || true
         cleanup
         wait_signalled 20   # the refresh tree was TERMed: the same bounded moment as the stop path for its temp removal, before PID 1 exits and the namespace is torn down
+        [ -n "$STOPPING" ] && exit 0   # a stop that landed inside the teardown is a stop: it exits 0, as at any other point
         exit 1
       fi
     fi

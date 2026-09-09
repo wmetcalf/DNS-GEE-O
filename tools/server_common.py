@@ -73,12 +73,19 @@ MAX_DOMAINS = 5000            # the whole list is ONE argv element: Linux caps a
 MAX_DOMAINS_BYTES = 100_000   # counted in UTF-8 BYTES, which is what execve counts (an IDN costs up to 4 per character)
 
 
+class EmptyBatch(ValueError):
+    """The list carries no name at all: the caller's error (400 on REST), never the binary's."""
+
+
 def check_batch(domains) -> None:
-    """Raise ValueError when the domains list could not become one argv element — or is empty (the MCP
-    tool has no pydantic min_length: this is the caller's error, named to the caller, never the
-    generic 'dnsgeeo failed' the binary's own failures get)."""
+    """Raise ValueError when the domains list could not become one argv element — or EmptyBatch when it
+    carries no name: empty, or every entry blank (the binary trims and drops blank tokens, then exits 2
+    with its usage banner — a 500 and two error lines per request from an unauthenticated port). The MCP
+    tool has no pydantic min_length: this is the caller's error, named to the caller."""
     if not domains:
-        raise ValueError("domains list is empty")
+        raise EmptyBatch("domains list is empty")
+    if not any(str(d).strip() for d in domains):
+        raise EmptyBatch("domains list has no names: every entry is blank")
     if len(domains) > MAX_DOMAINS:
         raise ValueError(f"domains list too large: at most {MAX_DOMAINS} names per request")
     if sum(len(str(d).encode("utf-8")) for d in domains) + len(domains) > MAX_DOMAINS_BYTES:

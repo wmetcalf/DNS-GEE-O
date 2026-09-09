@@ -4,6 +4,21 @@ import unittest
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def setUpModule():
+    # HERMETIC: the host's own dnsgeeo.conf (HOME, /usr/local/etc, /etc) must not decide a test — a bare-metal
+    # install naming an internal resolver turned four unrelated tests red. Tests that need a config file
+    # patch _config_paths themselves (patch.object wins over this).
+    global _NO_HOST_CONFIG, _REAL_CONFIG_PATHS
+    from unittest.mock import patch as _patch
+    _REAL_CONFIG_PATHS = server_common._config_paths   # for the one test that checks the HOME rule itself
+    _NO_HOST_CONFIG = _patch("tools.server_common._config_paths", lambda: [])
+    _NO_HOST_CONFIG.start()
+
+
+def tearDownModule():
+    _NO_HOST_CONFIG.stop()
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -430,10 +445,10 @@ class Round36Tests(unittest.TestCase):
             with patch.object(server_common, "_config_paths", lambda: [conf]):
                 self.assertEqual(server_common._binary_config("dns"), "127.0.0.53:53")   # parseConfig's map: last wins
         with patch.dict(os.environ, {"HOME": "/h"}):
-            self.assertEqual(server_common._config_paths()[0], "/h/.config/dnsgeeo/dnsgeeo.conf")
+            self.assertEqual(_REAL_CONFIG_PATHS()[0], "/h/.config/dnsgeeo/dnsgeeo.conf")
         env = dict(os.environ); env.pop("HOME", None)
         with patch.dict(os.environ, env, clear=True):
-            self.assertEqual(server_common._config_paths(), ["/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"])   # os.UserHomeDir() errors without HOME
+            self.assertEqual(_REAL_CONFIG_PATHS(), ["/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"])   # os.UserHomeDir() errors without HOME
 
     def test_mcp_misconfigured_default_hides_the_resolver(self):
         try:
@@ -481,6 +496,16 @@ class Round36Tests(unittest.TestCase):
             server_common.check_dns_allowed("8.8.8.8:53, ")
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
+
+    def test_blank_domains_are_the_callers_error(self):
+        for bad in ([""], ["  "], ["", ""]):
+            with self.assertRaises(server_common.EmptyBatch):
+                server_common.check_batch(bad)
+        server_common.check_batch(["", "example.com"])   # one real name is enough
+        c = self._client()
+        with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+            r = c.post("/resolve", json={"domains": [""]})
+        self.assertEqual(r.status_code, 400); self.assertIn("blank", r.json()["detail"]); rb.assert_not_called()
 
     def test_mcp_empty_domains_is_the_callers_error(self):
         try:
