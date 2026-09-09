@@ -76,7 +76,7 @@ def _load_afraid_public_domains():
     lolfsaas = os.getenv("DNSGEEO_LOLFSAAS_DB", "")   # the data directory is dirname of this path (serve_all.sh, data_refresh.py agree)
     candidates = [   # the configured path FIRST, like _get_psl: the image's baked copy always exists in the container and used to win over it
         os.getenv("DNSGEEO_AFRAID_DOMAINS_PATH", ""),
-        os.path.join(os.path.dirname(lolfsaas), "afraid_public_domains.txt") if lolfsaas else "",   # the relocated data dir: what the image sync writes and the Redis loader reads
+        os.path.join(os.path.dirname(lolfsaas) or "/app/data", "afraid_public_domains.txt") if lolfsaas else "",   # a bare filename means /app/data, as serve_all.sh and data_refresh.py read it — not the CWD   # the relocated data dir: what the image sync writes and the Redis loader reads
         os.path.join(os.path.dirname(__file__), "..", "data", "afraid_public_domains.txt"),
         os.path.join(os.path.dirname(__file__), "data", "afraid_public_domains.txt"),
     ]
@@ -91,7 +91,7 @@ def _load_afraid_public_domains():
                         line.strip().lower() for line in f if line.strip()
                     )
                 return _AFRAID_PUBLIC_DOMAINS
-            except OSError:
+            except (OSError, UnicodeDecodeError):   # a file that is not UTF-8 is no list, not the end of the whole WHOIS batch
                 pass
 
     _AFRAID_PUBLIC_DOMAINS = frozenset()
@@ -515,9 +515,7 @@ def whois_lookup(domain):
     registrant_address = ", ".join(dict.fromkeys(registrant_address_parts)) if registrant_address_parts else None
     return {
         "created_at": created.isoformat() if created else None,
-        "expiration_date": normalize_datetime(res.expiration_date).isoformat()
-        if res.expiration_date
-        else None,
+        "expiration_date": (lambda e: e.isoformat() if e else None)(normalize_datetime(res.expiration_date) if res.expiration_date else None),   # the PARSED value is guarded: '0000-00-00'/'unknown' survive python-whois as strings and used to drop every field
         "updated_date": normalize_datetime(res.updated_date).isoformat()
         if res.updated_date
         else None,
@@ -545,9 +543,11 @@ def load_cache(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            import fcntl
             try:
+                import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out (where the filesystem locks at all: both sides fall back to unlocked I/O on one that does not, and there a mid-write read can still see a truncated file)
+            except ImportError:   # no fcntl on this platform (Windows, where the binary and this helper also run): unlocked, as before the lock existed
+                pass
             except OSError as exc:   # a filesystem without flock (some NFS/FUSE mounts): read unlocked rather than read {} and save one entry over the cache
                 print(f"warning: whois cache {path} cannot be locked ({exc}); reading it unlocked", file=sys.stderr)
             return json.load(handle)   # instead of seeing a truncated file, returning {} and saving ONE entry over the whole cache
@@ -574,10 +574,12 @@ def save_cache(path, data):
         # (on a filesystem that refuses flock both sides go unlocked and that residual returns; a warning says so)
         if not os.path.isfile(path) or not os.access(path, os.W_OK):
             raise
-        import fcntl
-        with open(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "w", encoding="utf-8") as handle:
+        with open(os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)), "w", encoding="utf-8") as handle:
             try:
+                import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                pass
             except OSError as exc:   # a filesystem without flock: write unlocked (as the old open(path, "w") did) rather than never save there
                 print(f"warning: whois cache {path} cannot be locked ({exc}); rewriting it unlocked", file=sys.stderr)
             body = json.dumps(data)   # serialised BEFORE the truncate: a failing dump must not leave an empty cache

@@ -171,6 +171,35 @@ class Round36WhoisTests(unittest.TestCase):
             finally:
                 os.chmod(d, 0o755)
 
+    def test_cache_works_without_fcntl(self):
+        # the helper runs wherever the binary runs (Windows too): no fcntl there must mean unlocked I/O, not a crash
+        import builtins
+        real_import = builtins.__import__
+        def no_fcntl(name, *a, **k):
+            if name == "fcntl":
+                raise ImportError("No module named 'fcntl'")
+            return real_import(name, *a, **k)
+        with tempfile.TemporaryDirectory() as d, patch.object(builtins, "__import__", no_fcntl):
+            p = os.path.join(d, "c.json"); whois_rdap.save_cache(p, {"a": 1}); self.assertEqual(whois_rdap.load_cache(p), {"a": 1})
+            if os.geteuid() != 0:
+                os.chmod(d, 0o555)
+                try:
+                    whois_rdap.save_cache(p, {"b": 2}); self.assertEqual(whois_rdap.load_cache(p), {"b": 2})   # the in-place fallback, unlocked
+                finally:
+                    os.chmod(d, 0o755)
+
+    def test_a_bad_expiration_date_does_not_drop_the_entry(self):
+        self.assertIsNone(whois_rdap.normalize_datetime("0000-00-00"))
+        self.assertIsNone(whois_rdap.normalize_datetime("not defined"))
+
+    def test_an_afraid_list_that_is_not_utf8_is_skipped_not_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "afraid.txt"); open(p, "wb").write(b"caf\xe9.example\n")
+            with patch.dict(os.environ, {"DNSGEEO_AFRAID_DOMAINS_PATH": p}):
+                whois_rdap._AFRAID_PUBLIC_DOMAINS = None
+                got = whois_rdap._load_afraid_public_domains()   # no exception: the bad candidate is skipped and the next one (the repo's list) serves
+                self.assertNotIn("caf\xe9.example", got); self.assertIsInstance(got, frozenset)
+
     def test_save_cache_writes_through_a_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             target = os.path.join(d, "target.json"); link = os.path.join(d, "link.json")

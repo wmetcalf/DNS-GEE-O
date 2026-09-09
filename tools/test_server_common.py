@@ -889,6 +889,14 @@ class Round36Tests(unittest.TestCase):
                     fn(**kw)
                 self.assertEqual(str(cm.exception), str(boom), tool)
 
+    def test_health_deep_is_the_wedge_trigger(self):
+        # /health/deep is what serve_all.sh restarts the container on: an in-flight binary older than the wedge limit is 503, else 200
+        c = self._client()
+        with patch.object(server_common, "oldest_inflight_age", return_value=0.0):
+            self.assertEqual(c.get("/health/deep").status_code, 200)
+        with patch.object(server_common, "oldest_inflight_age", return_value=10 ** 6):
+            r = c.get("/health/deep"); self.assertEqual(r.status_code, 503, r.text)
+
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
             self.assertIsNone(server_common.default_dns())

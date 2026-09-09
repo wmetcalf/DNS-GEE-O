@@ -237,6 +237,45 @@ class Round36PslTests(unittest.TestCase):
 
 
 
+class SupervisorTests(unittest.TestCase):
+    def test_serve_all_parses_and_its_booleans_trim(self):
+        import subprocess
+        sh = os.path.join(os.path.dirname(__file__), "serve_all.sh")
+        self.assertEqual(subprocess.run(["sh", "-n", sh]).returncode, 0)   # the image's CMD: a syntax error here left every suite green
+        src = open(sh).read().splitlines()
+        def block(name):
+            i = next(n for n, l in enumerate(src) if l.startswith(name + "()"))
+            j = next(n for n in range(i + 1, len(src)) if src[n] and not src[n].startswith((" ", "\t", "}")))
+            return "\n".join(src[i:j])
+        for raw, want in ((" true ", "1"), ("TRUE", "1"), ("\tfalse", "0"), ("", "7"), ("maybe", "7")):   # trimmed like server_common.env_bool
+            r = subprocess.run(["sh", "-c", block("bool_or") + f"\nbool_or '{raw}' 7 X"], capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), want, (raw, r.stderr))
+        r = subprocess.run(["sh", "-e", "-c", block("descendants") + "\ndescendants $$; echo rc=$?"], capture_output=True, text=True)
+        self.assertIn("rc=0", r.stdout)   # a pid with no children: nothing printed, status 0 under set -e
+
+    def test_a_download_that_is_an_html_page_is_a_failure(self):
+        import http.server, threading, subprocess
+        body = b"<html><body>Sorry, we are down</body></html>"
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": ""}):
+                data_refresh.FAILURES.clear()
+                ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest)
+            self.assertFalse(ok); self.assertIn(f"http://127.0.0.1:{srv.server_port}/list", data_refresh.FAILURES)
+            self.assertEqual(open(dest).read(), "good.example\n")   # the volume's good list survives
+        srv.shutdown()
+
+    def test_a_future_mtime_is_refreshed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x"); open(p, "w").write("x"); f = os.path.getmtime(p) + 30 * 86400; os.utime(p, (f, f))
+            self.assertTrue(data_refresh.needs_refresh(p, 96))
+
+
 class SeedMtimeTests(unittest.TestCase):
     def test_seed_db_keeps_the_seeds_age_and_a_future_seed_is_refreshed(self):
         # serve_all.sh's seed_db copies the mounted GeoLite2 seed into the volume: the copy must carry the SEED's mtime

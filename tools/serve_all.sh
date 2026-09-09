@@ -20,7 +20,7 @@ MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
 # compose spells its flags "true", so "true" must mean on everywhere; an unrecognised
 # spelling is logged and takes the default rather than silently meaning off.
 bool_or() {  # $1 value, $2 default (1/0), $3 name -> prints 1 or 0
-  case "$(echo "$1" | tr 'A-Z' 'a-z')" in
+  case "$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" in   # trimmed like server_common.env_bool: " true " armed the server's signals but not this gate
     1|true|yes|on) echo 1 ;;
     0|false|no|off) echo 0 ;;
     '') echo "$2" ;;
@@ -63,6 +63,7 @@ descendants() {  # $1 pid -> prints every descendant pid, deepest first (same /p
       [ "$cp" = "$1" ] && { ( descendants "${c#/proc/}" ); echo "${c#/proc/}"; }
     done
   fi
+  return 0   # never the last AND-list's status: a pid with no children printed nothing and returned 1 (its one caller sits in a set +e window today)
 }
 kill_tree() {  # $1 pid
   [ -n "$1" ] || return 0

@@ -25,6 +25,8 @@ def needs_refresh(path, refresh_hours):
     except OSError:
         return True
     age_hours = (time.time() - mtime) / 3600.0
+    if age_hours < 0:   # a FUTURE mtime is not a fresh file (geoip_fetch.needs_refresh, its twin, has the same floor)
+        return True
     return age_hours >= refresh_hours
 
 
@@ -113,7 +115,12 @@ def download_url(url, dest_path):
         # own the descriptor FIRST: if urlopen raised before os.fdopen ran, the fd was leaked
         # (the temp unlinked but pinned as "(deleted)") once per failed download
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=download_timeout()) as response:
+            ctype = (response.headers.get("Content-Type") or "").lower()
             _copy_with_deadline(response, out, url)
+        with open(tmp_path, "rb") as fh:   # a 200 whose body is an HTML page (a captive portal, a CDN error page with a matching Content-Length)
+            head = fh.read(512).lstrip()   # replaced the volume's good list and became the signal set; no source of ours is markup
+        if ctype.startswith("text/html") or head[:1] == b"<":
+            raise ValueError(f"the response is an HTML page, not the list ({ctype or 'no content-type'}; body starts {head[:40]!r})")
         os.chmod(tmp_path, 0o644)   # mkstemp is 0600; keep the file world-readable like before
         os.replace(tmp_path, dest_path)
         return True
@@ -486,9 +493,14 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
     except Exception as exc:
         log(f"Redis pipeline failed: {exc}")
         FAILURES.append("redis-pipeline")
-        # Clean up staging keys on failure
+        # Clean up staging keys on failure — on a connection that may be the very thing that failed: a second error here must not
+        # replace the summary and the honest exit status (every later run deletes the staging keys first anyway)
         for staging_key, _ in rename_pairs:
-            r.delete(staging_key)
+            try:
+                r.delete(staging_key)
+            except Exception as exc2:  # noqa: BLE001
+                log(f"staging key {staging_key} not removed ({exc2}); the next run clears it")
+                break
 
 
 def refresh_geoip(refresh_hours):
