@@ -296,10 +296,11 @@ if [ -n "$STOPPING" ]; then
   # DNSGEEO_RESOLVE_TIMEOUT_S); docker's stop timeout is 10 s by default and expiring it is a
   # SIGKILL of this whole container, exit 137. Give the drain a bounded grace, then end it
   # ourselves so the stop is still the clean 0 it is documented to be.
-  # 8 s by default — inside docker's own 10 s stop timeout, which is what a plain `docker run`
-  # gets (a longer drain there is a SIGKILL, exit 137). The composes set stop_grace_period 30s
-  # AND DNSGEEO_STOP_GRACE_S=25 together; raise both, never one, when running the image elsewhere.
-  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-8}" 8 DNSGEEO_STOP_GRACE_S)"
+  # 6 s by default: the drain loop PLUS the post-kill second, the wait and the teardown must all
+  # fit inside docker's own 10 s stop timeout, which is what a plain `docker run` gets (measured:
+  # an 8 s loop landed at 9.2-10.0 s end to end — no margin). The composes set stop_grace_period
+  # 30s AND DNSGEEO_STOP_GRACE_S=25 together; raise both, never one, when running the image elsewhere.
+  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-6}" 6 DNSGEEO_STOP_GRACE_S)"
   i=0
   while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
   if kill -0 "$API_PID" 2>/dev/null; then

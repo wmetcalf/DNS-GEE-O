@@ -370,7 +370,7 @@ def refresh_geoip(refresh_hours):
             # its temporaries, KILL only if it ignores that
             raw = os.environ.get("DNSGEEO_GEOIP_TOTAL_TIMEOUT_S", "").strip()
             try:
-                budget = int(raw) if raw else 1800
+                budget = max(1, int(raw)) if raw else 1800   # clamped like every other timeout: 0 would kill the child at once
             except ValueError:
                 log(f"warning: DNSGEEO_GEOIP_TOTAL_TIMEOUT_S={raw!r} is not a number of seconds; using 1800")
                 budget = 1800

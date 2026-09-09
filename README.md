@@ -369,9 +369,9 @@ Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
 - `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-download timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
 - `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the container's own liveness probe of `/health`; booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
-- `DNSGEEO_STOP_GRACE_S` (default 8, under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 25 together with a 30 s `stop_grace_period` — outside the compose, raise it only with a matching `docker run --stop-timeout`
+- `DNSGEEO_STOP_GRACE_S` (default 6, so the drain plus teardown stays under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 25 (overridable from `.env`) together with a 30 s `stop_grace_period` — raise the two together, and outside the compose only with a matching `docker run --stop-timeout`
 - `DNSGEEO_RESOLVE_TIMEOUT_S` (default 120) - wall-clock cap on one dnsgeeo binary run behind `/resolve`
-- `DNSGEEO_GEOIP_TOTAL_TIMEOUT_S` (default 1800) - total budget for one GeoLite2 refresh (both editions)
+- `DNSGEEO_GEOIP_TOTAL_TIMEOUT_S` (default 1800, minimum 1) - total budget for one GeoLite2 refresh (both editions)
 - `DNSGEEO_HEALTH_WEDGE_GRACE_S` (default 30) - `/health/deep` (what the container's own probe uses) answers 503 only when a resolve has been in flight this long PAST `DNSGEEO_RESOLVE_TIMEOUT_S`; a merely saturated pool is 200
 - `DNSGEEO_IMAGE_DATA_ADOPT` (default false) - for one start, let the image's copy replace a volume file that has no provenance record
 - `DNSGEEO_STARTUP_FORCE_REFRESH` (default false) - re-download every list at container start even when the volume's copies are fresh
