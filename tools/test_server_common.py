@@ -670,9 +670,37 @@ class Round36Tests(unittest.TestCase):
                 open(conf, "w", newline="").write(text)
                 with patch.object(server_common, "_config_paths", lambda: [conf]):
                     server_common.check_binary_config()
-            open(conf, "w").write("dns=8.8.8.8:53\ndoh=yes\n")   # dead text under the composes' DNSGEEO_DOH: the binary is handed --doh and never reads the line
+            # a key a FLAG names is dead text to the binary (applyConfigValues gates every key on setFlags): the guard judges the
+            # request's own command line — doh=yes under the composes' DNSGEEO_DOH, whois=yes under a request's whois=false,
+            # timeout-ms=fast under a request's timeout_ms — and still refuses the same file for a request that names no flag
+            open(conf, "w").write("dns=8.8.8.8:53\ndoh=yes\n")
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch.dict(os.environ, {"DNSGEEO_DOH": "true"}):
-                server_common.check_binary_config()
+                server_common.check_binary_config(server_common.flagged_keys(server_common.dnsgeeo_args(["example.com"])))
+                with self.assertRaises(server_common.BinaryConfigError):
+                    server_common.check_binary_config()   # no flag at all: the binary parses the line and exits
+            for text, ok, bad in (("dns=8.8.8.8:53\nwhois=yes\n", {"whois": False}, {"whois_timeout_ms": 5}),
+                                  ("timeout-ms=fast\n", {"timeout_ms": 300}, {"parallel": 4}),
+                                  ("parallel=many\ncheck-malicious=on\n", {"parallel": 4, "check_malicious": True}, {"parallel": 4})):
+                open(conf, "w").write(text)
+                with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", **ok})
+                    self.assertEqual(r.status_code, 200, (text, r.text)); rb.assert_called_once()
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", **bad})
+                    self.assertEqual(r.status_code, 500, (text, r.text)); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_called_once()
+                    try:
+                        from tools import mcp_server
+                        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+                        with patch("tools.mcp_server.run_dnsgeeo", return_value=[]) as rd:   # the MCP tool judges the same command line
+                            fn(domains=["example.com"], dns="8.8.8.8:53", **ok); rd.assert_called_once()
+                            with self.assertRaises(ValueError) as cm:
+                                fn(domains=["example.com"], dns="8.8.8.8:53", **bad)
+                            self.assertIn("config file is invalid", str(cm.exception)); rd.assert_called_once()
+                    except ImportError:
+                        pass
+            open(conf, "w").write("pretty=yes\n")   # the PSL surfaces judge THEIR command line: --pretty is never passed by the REST route
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                server_common.check_binary_config(server_common.flagged_keys(server_common.psl_args(pretty=True)))
 
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):

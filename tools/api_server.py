@@ -10,9 +10,26 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
-                                     check_binary_config, check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
-                                     run_dnsgeeo_psl_private_list)
+    from tools.server_common import (
+    BadDomain,
+    BinaryConfigError,
+    BodyCap,
+    EmptyBatch,
+    MAX_BODY_BYTES,
+    ResolveTimeout,
+    check_batch,
+    check_binary_config,
+    check_dns_allowed,
+    check_doh_compatible,
+    dnsgeeo_args,
+    effective_dns,
+    flagged_keys,
+    normalize_dns,
+    normalize_domains,
+    psl_args,
+    run_dnsgeeo,
+    run_dnsgeeo_psl_private_list,
+)
 except ImportError:
     import server_common
     from server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
@@ -89,8 +106,12 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     dns = normalize_dns(req.dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
+    opts = dict(dns=dns, timeout_ms=req.timeout_ms, parallel=req.parallel, prefer_ipv6=req.prefer_ipv6, check_malicious=req.check_malicious,
+                city_db=req.city_db, asn_db=req.asn_db, whois=req.whois, whois_timeout_ms=req.whois_timeout_ms, doh=req.doh, signals=req.signals)
     try:
-        check_binary_config()   # ALWAYS, not only when a guard happens to read the file: a config the binary refuses is the server's fault, said so
+        # ALWAYS, not only when a guard happens to read the file: a config the binary refuses is the server's fault, said so —
+        # judged for THIS request's command line (a key its flags name is one the binary never parses)
+        check_binary_config(flagged_keys(dnsgeeo_args(domains, **opts)))
         check_dns_allowed(dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
         check_doh_compatible(dns, req.doh)
     except BinaryConfigError as exc:   # the guards read the binary's config file: one it refuses is the SERVER's fault, never the caller's
@@ -113,20 +134,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
             # per request; and a default the server's setting could not use IS usable under a doh the caller chose (an https:// default with doh=true)
             raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: turn it {'off' if req.doh else 'on'} or name an allowed resolver in dns") from exc
     try:
-        results = run_dnsgeeo(
-            domains=domains,
-            dns=dns,
-            timeout_ms=req.timeout_ms,
-            parallel=req.parallel,
-            prefer_ipv6=req.prefer_ipv6,
-            check_malicious=req.check_malicious,
-            city_db=req.city_db,
-            asn_db=req.asn_db,
-            whois=req.whois,
-            whois_timeout_ms=req.whois_timeout_ms,
-            doh=req.doh,
-            signals=req.signals,
-        )
+        results = run_dnsgeeo(domains=domains, **opts)
     except ResolveTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except Exception as exc:
@@ -138,6 +146,11 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
 
 @app.get("/psl-private-list")
 def psl_private_list() -> Dict[str, Any]:
+    try:
+        check_binary_config(flagged_keys(psl_args()))   # the same up-front refusal as /resolve, for this command line
+    except BinaryConfigError as exc:
+        _log.error("%s", exc)
+        raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
     try:
         entries = run_dnsgeeo_psl_private_list()
     except ResolveTimeout as exc:

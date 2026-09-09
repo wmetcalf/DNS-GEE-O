@@ -5,8 +5,23 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_binary_config, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
-                                     run_dnsgeeo, run_dnsgeeo_psl_private_list)
+    from tools.server_common import (
+    BinaryConfigError,
+    BodyCap,
+    MAX_BODY_BYTES,
+    check_batch,
+    check_binary_config,
+    check_dns_allowed,
+    check_doh_compatible,
+    dnsgeeo_args,
+    effective_dns,
+    flagged_keys,
+    normalize_dns,
+    normalize_domains,
+    psl_args,
+    run_dnsgeeo,
+    run_dnsgeeo_psl_private_list,
+)
 except ImportError:
     from server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_binary_config, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                run_dnsgeeo, run_dnsgeeo_psl_private_list)
@@ -78,9 +93,15 @@ def dnsgeeo_resolve(
     """
     if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
+    domains = normalize_domains(domains)   # the names as the binary splits them: validated one by one, the caller's error by name
+    check_batch(domains)
     dns = normalize_dns(dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
+    opts = dict(dns=dns, timeout_ms=timeout_ms, parallel=parallel, prefer_ipv6=prefer_ipv6, check_malicious=check_malicious, city_db=city_db,
+                asn_db=asn_db, whois=whois, whois_timeout_ms=whois_timeout_ms, doh=doh, signals=signals)
     try:
-        check_binary_config()   # ALWAYS: a config file the binary refuses is the server's fault, said generically, before any guard or spawn
+        # ALWAYS: a config file the binary refuses is the server's fault, said generically, before any guard or spawn —
+        # judged for THIS call's command line (a key its flags name is one the binary never parses)
+        check_binary_config(flagged_keys(dnsgeeo_args(domains, **opts)))
         check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
         check_doh_compatible(dns, doh)
     except BinaryConfigError as exc:   # the binary's config file is one it refuses: the server's fault, said generically to the caller
@@ -99,23 +120,8 @@ def dnsgeeo_resolve(
                 raise ValueError("server misconfigured: the default resolver is not usable (see the server log)") from None
             # the CALLER's doh against the server default: the caller's error, named to the caller (the resolver itself is not)
             raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
-    domains = normalize_domains(domains)   # the names as the binary splits them: validated one by one, the caller's error by name
-    check_batch(domains)
     try:
-        results = run_dnsgeeo(
-            domains=domains,
-            dns=dns,
-            timeout_ms=timeout_ms,
-            parallel=parallel,
-            prefer_ipv6=prefer_ipv6,
-            check_malicious=check_malicious,
-            city_db=city_db,
-            asn_db=asn_db,
-            whois=whois,
-            whois_timeout_ms=whois_timeout_ms,
-            doh=doh,
-            signals=signals,
-        )
+        results = run_dnsgeeo(domains=domains, **opts)
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
         raise ValueError(_failed(exc)) from None
     return {"results": results}
@@ -133,6 +139,11 @@ def dnsgeeo_psl_private_list() -> Dict[str, Any]:
     Returns:
         Dictionary with "results" key containing list of {suffix, owner} entries
     """
+    try:
+        check_binary_config(flagged_keys(psl_args()))   # the same up-front refusal as the resolve tool, for this command line
+    except BinaryConfigError as exc:
+        _log.error("%s", exc)
+        raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
     try:
         entries = run_dnsgeeo_psl_private_list()
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller

@@ -6,7 +6,7 @@ import sys
 import time
 import threading
 import signal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 
 _QUOTED_URL = re.compile(r'(parse )"[^"]*://[^"]*"')   # go-redis / net/url quote the WHOLE offending URL: `parse "redis://…"` — and it is offending precisely because the userinfo holds a '/', a space or a bad escape
@@ -158,11 +158,13 @@ _GO_BOOLS = ("1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "fal
 _SCAN_TOKEN_MAX = 64 * 1024   # bufio.Scanner's default MaxScanTokenSize: a longer line is "token too long", exit 1
 
 
-def _binary_config(key: str) -> Optional[str]:
+def _binary_config(key: str, flagged: Optional[FrozenSet[str]] = None) -> Optional[str]:
     """One key of the binary's own config file — the same files, order, first-found rule, key spelling
     and quote stripping as config_loader.go. install.sh writes such a file (dns=..., no doh key) and
     run_dnsgeeo passes no flag for a knob neither the request nor the environment speaks to, so the
-    binary's file is what decides then: the guards must read it the same way."""
+    binary's file is what decides then: the guards must read it the same way. With ``flagged`` (the
+    keys this request passes as flags) the file is also checked for the values the binary would refuse
+    to parse — and only those: applyConfigValues never parses a key a flag names."""
     for path in _config_paths():
         try:
             with open(path, encoding="utf-8", errors="replace", newline="") as fh:
@@ -190,12 +192,12 @@ def _binary_config(key: str) -> Optional[str]:
                 v = v[1:-1]
             last[ck] = (n, v.strip())   # LAST occurrence wins (an appended override line corrects an earlier one — and is the only one validated)
         for ck, (n, v) in last.items():   # applyConfigValues' refusals, on the value the binary will actually parse
+            if flagged is None or ck in flagged:
+                # a key a flag names is dead text to the binary (applyConfigValues gates every key on setFlags): whois=yes
+                # under a request's whois=false, doh=yes under the composes' DNSGEEO_DOH — refusing those took a working
+                # stack down. The set comes from the request's own command line (flagged_keys), never from a second mirror
+                continue
             if ck in _CONFIG_BOOL_KEYS and v not in _GO_BOOLS:
-                # doh= / signals= are parsed only when no --doh / --signals flag is passed (applyConfigValues gates on the
-                # flag): run_dnsgeeo always passes the flag when DNSGEEO_DOH / DNSGEEO_SIGNALS is set (the composes set both),
-                # so the line is dead text for the API then — refusing it took a working stack down
-                if ck in ("doh", "signals") and os.environ.get("DNSGEEO_" + ck.upper(), "").strip():
-                    continue
                 raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a boolean (true/false, as strconv.ParseBool reads it — not yes/on); the binary refuses to start on it")
             if ck in _CONFIG_INT_KEYS:
                 if not re.fullmatch(r"[+-]?[0-9]+", v) or not (-(1 << 63) <= int(v) < (1 << 63)):   # strconv.Atoi: ASCII digits, int64 range
@@ -206,13 +208,13 @@ def _binary_config(key: str) -> Optional[str]:
     return None
 
 
-def check_binary_config() -> None:
+def check_binary_config(flagged: FrozenSet[str] = frozenset()) -> None:
     """Refuse a request up front when the binary's config file is one it will exit on: _binary_config
-    walks the whole file (the loader's refusals AND applyConfigValues' type refusals) whatever key is
-    asked, so one read is the check. Called at the top of both surfaces — the guards read the file only
-    incidentally (a request naming dns AND doh consulted it nowhere and got the generic 500 from a doomed
-    binary)."""
-    _binary_config("dns")
+    walks the whole file (the loader's refusals, and applyConfigValues' type refusals for every key not in
+    ``flagged``) whatever key is asked, so one read is the check. Called at the top of both surfaces with
+    flagged_keys(<this request's command line>) — the guards read the file only incidentally (a request
+    naming dns AND doh consulted it nowhere and got the generic 500 from a doomed binary)."""
+    _binary_config("dns", flagged=flagged)
 
 
 def _binary_config_doh() -> Optional[bool]:
@@ -366,7 +368,7 @@ def resolve_timeout() -> int:
         return 120
 
 
-def run_dnsgeeo(
+def dnsgeeo_args(
     domains: List[str],
     dns: Optional[str] = None,
     timeout_ms: Optional[int] = None,
@@ -384,10 +386,11 @@ def run_dnsgeeo(
     whois_redis_url: Optional[str] = None,
     doh: Optional[bool] = None,
     signals: Optional[bool] = None,
-) -> List[Dict[str, Any]]:
-    if not domains:
-        raise ValueError("domains list is empty")
-
+) -> List[str]:
+    """The binary's command line for one request — the ONE place a request option becomes a flag. Everything
+    the config-file guard needs to know about the request is which keys arrive as flags (flagged_keys): the
+    binary parses a config key only when no flag names it (applyConfigValues gates every key on setFlags),
+    so a value it would never read must not be refused on its behalf."""
     args = [_default_dnsgeeo_bin(), "--list", ",".join(domains)]
 
     dns = effective_dns(dns)   # a request naming no resolver goes to DNSGEEO_DEFAULT_DNS when set
@@ -447,6 +450,38 @@ def run_dnsgeeo(
             args += ["--whois-python", py]
         if whois_timeout_ms is not None:
             args += ["--whois-timeout-ms", str(whois_timeout_ms)]
+    return args
+
+
+def flagged_keys(args: List[str]) -> FrozenSet[str]:
+    """The config keys the binary will NOT read for this command line: every --key or --key=value in it.
+    The same spelling as config_loader.go's setFlags (the flag name IS the config key)."""
+    return frozenset(a[2:].split("=", 1)[0] for a in args[1:] if a.startswith("--"))
+
+
+def run_dnsgeeo(
+    domains: List[str],
+    dns: Optional[str] = None,
+    timeout_ms: Optional[int] = None,
+    parallel: Optional[int] = None,
+    prefer_ipv6: Optional[bool] = None,
+    check_malicious: Optional[bool] = None,
+    city_db: Optional[str] = None,
+    asn_db: Optional[str] = None,
+    whois: Optional[bool] = None,
+    whois_tool: Optional[str] = None,
+    whois_python: Optional[str] = None,
+    whois_timeout_ms: Optional[int] = None,
+    whois_cache_path: Optional[str] = None,
+    whois_cache_ttl_hours: Optional[int] = None,
+    whois_redis_url: Optional[str] = None,
+    doh: Optional[bool] = None,
+    signals: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    if not domains:
+        raise ValueError("domains list is empty")
+
+    args = dnsgeeo_args(domains, dns=dns, timeout_ms=timeout_ms, parallel=parallel, prefer_ipv6=prefer_ipv6, check_malicious=check_malicious, city_db=city_db, asn_db=asn_db, whois=whois, whois_tool=whois_tool, whois_python=whois_python, whois_timeout_ms=whois_timeout_ms, whois_cache_path=whois_cache_path, whois_cache_ttl_hours=whois_cache_ttl_hours, whois_redis_url=whois_redis_url, doh=doh, signals=signals)
 
     env = os.environ.copy()
     if whois_cache_path:
@@ -468,12 +503,12 @@ def run_dnsgeeo(
         raise RuntimeError("dnsgeeo returned invalid JSON") from exc
 
 
-def run_dnsgeeo_psl_private_list(
+def psl_args(
     pretty: bool = False,
     whois_tool: Optional[str] = None,
     whois_python: Optional[str] = None,
     whois_timeout_ms: Optional[int] = None,
-) -> List[Dict[str, Any]]:
+) -> List[str]:
     args = [_default_dnsgeeo_bin(), "--psl-private-list"]
     if pretty:
         args.append("--pretty")
@@ -485,7 +520,16 @@ def run_dnsgeeo_psl_private_list(
         args += ["--whois-python", py]
     if whois_timeout_ms is not None:
         args += ["--whois-timeout-ms", str(whois_timeout_ms)]
+    return args
 
+
+def run_dnsgeeo_psl_private_list(
+    pretty: bool = False,
+    whois_tool: Optional[str] = None,
+    whois_python: Optional[str] = None,
+    whois_timeout_ms: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    args = psl_args(pretty=pretty, whois_tool=whois_tool, whois_python=whois_python, whois_timeout_ms=whois_timeout_ms)
     try:
         output = _run_binary(args, os.environ.copy())
     except subprocess.CalledProcessError as exc:
