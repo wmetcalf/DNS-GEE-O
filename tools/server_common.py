@@ -520,8 +520,15 @@ class BodyCap:
         state = {"seen": 0, "over": False, "done": False, "inner_started": False, "answered": False}
 
         async def counting_receive():
-            if state["over"] or state["done"]:
+            if state["over"]:
                 return {"type": "http.disconnect"}
+            if state["done"]:
+                # the body has been handed over: from here the app is LISTENING for the client going away
+                # (Starlette's streaming responses await receive() beside the response task and cancel it on a
+                # disconnect), and a real server blocks that call until the client really leaves. Answering it
+                # with an immediate disconnect cancelled every MCP response after its headers (an SSE body of
+                # zero bytes): the real receive is what must answer it
+                return await receive()
             # the body is ASSEMBLED here (at most `cap` bytes) and handed to the app in ONE message once complete:
             # forwarding chunks as they arrived let the app parse a prefix that happened to be complete JSON (or,
             # with a trailing sentinel, a UTF-16 body whose last code unit the sentinel completed) and run the

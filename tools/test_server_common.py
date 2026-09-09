@@ -418,6 +418,46 @@ class Round35Tests(unittest.TestCase):
             asyncio.run(app(scope, receive, send))
         self.assertEqual(sent[0]["status"], 413, sent); rb.assert_not_called()
 
+    def test_a_complete_body_leaves_the_disconnect_listener_to_the_server(self):
+        # Starlette's streaming responses (the MCP transport) await receive() BESIDE the response task and cancel
+        # the response when it yields http.disconnect; a real server only answers that call when the client goes
+        # away. The wrapper answered it at once after handing the body over, so every MCP response died after its
+        # headers. Modelled here: the inner app races the listener against its response, like Starlette does
+        import asyncio
+        gone = asyncio.Event()   # never set: the client stays
+        msgs = [{"type": "http.request", "body": b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', "more_body": False}]
+        sent = []
+
+        async def receive():
+            if msgs:
+                return msgs.pop(0)
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            sent.append(msg)
+
+        async def inner(scope, receive, send):
+            body = (await receive())["body"]
+
+            async def respond():
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await asyncio.sleep(0.01)
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+
+            async def listen():
+                while (await receive())["type"] != "http.disconnect":
+                    pass
+            r, l = asyncio.ensure_future(respond()), asyncio.ensure_future(listen())
+            done, _ = await asyncio.wait({r, l}, return_when=asyncio.FIRST_COMPLETED)
+            for t in (r, l):
+                t.cancel()
+            self.assertIn(r, done, "the disconnect listener won: the response was cancelled after its headers")
+        scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": [(b"content-type", b"application/json")]}
+        asyncio.run(server_common.BodyCap(inner, 1024)(scope, receive, send))
+        self.assertEqual([m["type"] for m in sent], ["http.response.start", "http.response.body"], sent)
+        self.assertEqual(sent[1]["body"], b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+
     def test_empty_dns_takes_the_default_guards(self):
         c = self._client(); os.environ["DNSGEEO_ALLOWED_DNS"] = "9.9.9.9:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.7:53"; os.environ.pop("DNSGEEO_DOH", None)
         try:
