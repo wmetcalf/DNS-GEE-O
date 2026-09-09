@@ -376,7 +376,14 @@ Environment variables:
 - `DNSGEEO_HEALTH_WEDGE_GRACE_S` (default 30) - `/health/deep` (what the container's own probe uses) answers 503 only when a resolve has been in flight this long PAST `DNSGEEO_RESOLVE_TIMEOUT_S`; a merely saturated pool is 200
 - `DNSGEEO_IMAGE_DATA_ADOPT` (default false) - for one start, let the image's copy replace a volume file that has no provenance record
 - `DNSGEEO_STARTUP_FORCE_REFRESH` (default false) - re-download every list at container start even when the volume's copies are fresh
-- `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica's queued startup work and its daily refresh wait for another replica's refresh lock (the API is already serving while the queued work waits)
+- `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica's queued startup work and its daily refresh wait for another replica's refresh lock per attempt (the API is already serving; queued startup work retries until it wins, each expiry logged; a daily refresh that times out is skipped for that day)
+- `DNSGEEO_SKIP_DATA_REFRESH` (default false) - never download data: no refresh at start and no daily loop; the volume's copies are served as pinned (curated lists, egress-filtered deployments)
+- `DNSGEEO_DATA_REFRESH_SECONDS` - the daily loop's period in seconds, overriding `DNSGEEO_DATA_REFRESH_HOURS` (tests)
+- `DNSGEEO_IMAGE_DATA_DIR` (default `/app/data-image`) / `DNSGEEO_GEOIP_SEED_DIR` - where the image's copies of the data files and the GeoLite2 seeds live; the data directory itself is `dirname` of `DNSGEEO_LOLFSAAS_DB` (relocate the data by moving that path, the PSL, the whois cache and the afraid list together)
+- `DNSGEEO_REFRESH_LOCK` (default `<data dir>/.refresh.lock`) - the flock every replica takes for any write to the shared volume
+- `DNSGEEO_GEOIP_REFRESH_HOURS` (default 96) / `DNSGEEO_GEOIP_FORCE_DOWNLOAD` - GeoLite2 refresh age (0 or less = always) and a one-start force
+- `DNSGEEO_BIN`, `DNSGEEO_API_HOST` / `DNSGEEO_API_PORT`, `DNSGEEO_MCP_HOST` / `DNSGEEO_MCP_PORT` - the resolver binary and the two listeners
+- `DNSGEEO_LOLFSAAS_DB`, `DNSGEEO_PSL_PATH`, `DNSGEEO_WHOIS_CACHE_PATH`, `DNSGEEO_AFRAID_DOMAINS_PATH`, `DNSGEEO_WHOIS_WORKERS` - data file paths (the Dockerfile sets the first two under `/app/data`) and the WHOIS helper pool size
 - `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48)
 - `DNSGEEO_CITY_DB` / `DNSGEEO_ASN_DB` (override DB paths in container)
 - `DNSGEEO_WHOIS_TOOL` / `DNSGEEO_WHOIS_PYTHON` (override WHOIS helper paths)

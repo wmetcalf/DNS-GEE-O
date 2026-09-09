@@ -150,7 +150,7 @@ seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"
 # and this syncs it the way a package manager treats a config file: a file the runtime never
 # changed (its hash still matches what the image last provided) follows the new image; a file
 # the refresh rewrote (lolfsaas.json, the PSL) is the volume's and is left alone.
-DATA_DIR="${DNSGEEO_DATA_DIR:-/app/data}"
+DATA_DIR="$(dirname "${DNSGEEO_LOLFSAAS_DB:-/app/data/lolfsaas.json}")"   # the SAME definition data_refresh.py uses (dirname of the lolfsaas path): the lock, the sweep and the image sync must cover the directory the refresh actually writes — a separate knob split them
 IMAGE_DATA="${DNSGEEO_IMAGE_DATA_DIR:-/app/data-image}"
 sync_image_data() {
   [ -d "$IMAGE_DATA" ] || return 0
@@ -213,11 +213,11 @@ sweep_stale_temps() { find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2
 REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
 LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py itself exits with
 LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
-locked_refresh() {  # runs data_refresh.py under the lock; args pass through
+locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisition of the lock; args pass through
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
     echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s)…" >&2
   fi
-  with_refresh_lock "$LOCK_WAIT" python /app/tools/data_refresh.py "$@" || {
+  with_refresh_lock "$LOCK_WAIT" sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; shift; exec python /app/tools/data_refresh.py "$@"' sweep-then-refresh "$DATA_DIR" "$@" || {
     rc=$?
     if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
@@ -238,7 +238,7 @@ startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); run
   if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
     ( if [ "$1" -gt 0 ]; then
         if ! flock -n 9; then echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to $1s)…" >&2; fi
-        flock -w "$1" 9 || exit "$LOCK_TIMEOUT_RC"
+        flock -w "$1" 9 || { echo "warning: another replica held the refresh lock for $1s: the startup sweep, image sync and initial refresh are still pending" >&2; exit "$LOCK_TIMEOUT_RC"; }
       else
         flock -n 9 || exit "$LOCK_TIMEOUT_RC"
       fi
@@ -255,7 +255,10 @@ INIT_PID=$!
 rc=0; wait "$INIT_PID" || rc=$?; INIT_PID=""   # (|| : a non-zero status must not trip set -e before the fallback below)
 if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
   echo "another replica holds the refresh lock: binding the API now, startup work queued in the background" >&2
-  ( startup_volume_work "$LOCK_WAIT" 2>&1 | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
+  # QUEUED means it happens: keep waiting in LOCK_WAIT slices (each expiry announced above) until
+  # the lock is won — the API is serving meanwhile, and on_signal tree-kills this subshell
+  ( while :; do rc=0; startup_volume_work "$LOCK_WAIT" || rc=$?; [ "$rc" -eq "$LOCK_TIMEOUT_RC" ] || break; done 2>&1 \
+      | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
   INIT_BG_PID=$!
 fi
 
@@ -274,13 +277,14 @@ if [ "$MCP_ENABLED" = "1" ]; then
 fi
 
 # Background data refresh loop
-if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
+if [ "$SKIP" = "1" ]; then
+  echo "DNSGEEO_SKIP_DATA_REFRESH: no data refresh at start or daily; serving the volume's data as pinned" >&2
+elif [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_SECONDS="$(num_or "${DNSGEEO_DATA_REFRESH_SECONDS:-$((DATA_REFRESH_HOURS * 3600))}" $((DATA_REFRESH_HOURS * 3600)) DNSGEEO_DATA_REFRESH_SECONDS)"   # seconds override: tests
   [ "$REFRESH_SECONDS" -ge 1 ] || REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
   (
     while true; do
       sleep "$REFRESH_SECONDS"
-      ( flock -w "$LOCK_WAIT" 9 && sweep_stale_temps ) 9>>"$REFRESH_LOCK" 2>/dev/null || true   # reclaim a crashed writer's temp between starts
       locked_refresh 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
     done
   ) &
@@ -359,7 +363,7 @@ if [ -n "$STOPPING" ]; then
     # whatever the tree still holds
     kids="$(descendants "$API_PID")"   # collected FIRST: once uvicorn is gone its children are reparented to init and no walk finds them
     kill -9 "$API_PID" 2>/dev/null || true; sleep 1
-    for k in $kids; do kill "$k" 2>/dev/null || true; done
+    for k in $kids; do kill "$k" 2>/dev/null || true; KILLED="$KILLED $k"; done   # they join the bounded wait below (a bare kill was never waited on: teardown SIGKILLed a binary mid-cleanup)
   fi
 fi
 wait "$API_PID"
