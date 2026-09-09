@@ -8,6 +8,18 @@ import signal
 from typing import Any, Dict, List, Optional
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    """ONE reading of a boolean knob for every consumer (the composes spell their flags "true", the
+    supervisor's bool_or takes 1/true/yes/on): a spelling that turns the supervisor's gate on must
+    turn the feature on too, or a replica waits for a signal load that can never come."""
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _default_city_db() -> str:
     return os.getenv("DNSGEEO_CITY_DB", "")
 
@@ -144,7 +156,7 @@ def run_dnsgeeo(
 
     if signals is True:
         args += ["--signals"]
-    elif signals is None and os.getenv("DNSGEEO_SIGNALS") == "true":
+    elif signals is None and env_bool("DNSGEEO_SIGNALS"):
         args += ["--signals"]
 
     city_db = _existing_path(city_db or _default_city_db())

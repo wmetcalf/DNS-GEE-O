@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+START_TS="$(date +%s)"   # when THIS replica started: a forced refresh a sibling finished after this counts for this start wave
 
 API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
 . "$(dirname "$0")/probe_host.sh"   # shared with docker's healthcheck (tools/healthcheck.sh)
@@ -229,10 +230,11 @@ mkdir -p "$(dirname "$REFRESH_LOCK")" 2>/dev/null || true   # BEFORE any touch o
 LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py itself exits with
 LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
 locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisition of the lock; args pass through
+  # the daily cycle NEVER forces GeoLite2 (DNSGEEO_GEOIP_FORCE_DOWNLOAD is a start-time knob, once per wave)
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
     echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s)…" >&2
   fi
-  with_refresh_lock "$LOCK_WAIT" sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; shift; exec python /app/tools/data_refresh.py "$@"' sweep-then-refresh "$DATA_DIR" "$@" || {
+  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; shift; exec python /app/tools/data_refresh.py "$@"' sweep-then-refresh "$DATA_DIR" "$@" || {
     rc=$?
     if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
@@ -250,16 +252,24 @@ locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisi
 FORCE="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)"
 SKIP="$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)"
 startup_refresh() {  # the initial data_refresh.py run (under the lock); with DNSGEEO_SKIP_DATA_REFRESH it runs OFFLINE (no download; it still loads the volume's copies into Redis)
-  # a FORCED startup refresh is forced ONCE per volume, not once per replica: on the -lb stack all
-  # four replicas carry the same DNSGEEO_STARTUP_FORCE_REFRESH, took the lock in turn and each
-  # re-downloaded both GeoLite2 editions on one key — the very burst the shared lock exists to prevent.
-  # The forcing run leaves a marker; a sibling that finds it younger than an hour runs an ordinary refresh.
-  force="$FORCE"
-  if [ "$force" = "1" ] && [ -n "$(find "$DATA_DIR" -maxdepth 1 -name .forced-refresh -mmin -60 2>/dev/null)" ]; then
-    echo "a sibling replica forced the refresh within the hour: running an ordinary refresh instead of forcing again" >&2; force=0
+  # A FORCED startup refresh (DNSGEEO_STARTUP_FORCE_REFRESH, and DNSGEEO_GEOIP_FORCE_DOWNLOAD, which
+  # only ever applies at start) is forced ONCE per volume per START WAVE, not once per replica: on
+  # the -lb stack all four replicas carry the same flag, took the lock in turn and each re-downloaded
+  # both GeoLite2 editions on one key — the very burst the shared lock exists to prevent. A forcing
+  # run that SUCCEEDS leaves a marker; a replica whose start predates that marker (it was already
+  # waiting while a sibling forced) runs an ordinary refresh. A later start — a restart, the next
+  # `up`, the single-container compose — is newer than the marker and forces again, as documented.
+  force="$FORCE"; geoip_force="${DNSGEEO_GEOIP_FORCE_DOWNLOAD:-}"
+  marker="$DATA_DIR/.forced-refresh"
+  if { [ "$force" = "1" ] || [ -n "$geoip_force" ]; } && [ -f "$marker" ] && [ "$(stat -c %Y "$marker" 2>/dev/null || echo 0)" -ge "$START_TS" ]; then
+    echo "a sibling replica's forced refresh finished after this replica started: running an ordinary refresh instead of forcing again" >&2
+    force=0; geoip_force=""
   fi
-  DNSGEEO_DATA_FORCE_REFRESH="$force" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2
-  [ "$force" = "1" ] && touch "$DATA_DIR/.forced-refresh" 2>/dev/null
+  rc=0
+  if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" python /app/tools/data_refresh.py || rc=$?
+  else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD python /app/tools/data_refresh.py || rc=$?; fi
+  [ "$rc" -eq 0 ] || echo "warning: initial data refresh failed (status $rc); continuing" >&2
+  if [ "$rc" -eq 0 ] && { [ "$force" = "1" ] || [ -n "$geoip_force" ]; }; then touch "$marker" 2>/dev/null; fi   # only a SUCCESSFUL forced run counts for the wave: a failed one must not deny the retry
   return 0
 }
 startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); runs under the lock; rc 75 = lock not obtained
@@ -296,7 +306,7 @@ if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
     # every signal as a clean miss (the engine treats a missing key as "not listed"). So: when
     # signals are on and redis has never been loaded, wait for the first load — bounded by
     # LOCK_WAIT, and never when redis cannot be asked (then there is nothing to wait for).
-    if [ "$(bool_or "${DNSGEEO_SIGNALS:-}" 0 DNSGEEO_SIGNALS)" = "1" ]; then
+    if [ "$(bool_or "${DNSGEEO_SIGNALS:-}" 0 DNSGEEO_SIGNALS)" = "1" ]; then   # the same spellings server_common.env_bool takes: a spelling that arms this gate turns signals on
       SIGNALS_URL="${DNSGEEO_SIGNALS_REDIS:-${DNSGEEO_WHOIS_REDIS_URL:-redis://localhost:6379/0}}"
       # 0 = loaded, 1 = reachable and empty, 2 = cannot ask (unreachable, no client) — an uncaught error would also be 1
       signals_loaded() { SIGNALS_URL="$SIGNALS_URL" python -c "

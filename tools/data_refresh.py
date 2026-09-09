@@ -510,7 +510,8 @@ def main():
     refresh_psl(psl_path, effective_hours)
 
     # Signal data refresh (only when signals are enabled)
-    if os.environ.get("DNSGEEO_SIGNALS") == "true":
+    from server_common import env_bool   # the same spelling rule as the API and the supervisor's gate
+    if env_bool("DNSGEEO_SIGNALS"):
         redis_url = os.environ.get("DNSGEEO_SIGNALS_REDIS")
         if not redis_url:
             redis_url = os.environ.get(
