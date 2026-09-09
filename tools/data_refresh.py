@@ -376,15 +376,20 @@ def refresh_geoip(refresh_hours):
                 budget = 1800
             proc = subprocess.Popen([sys.executable, geoip_script], env=env)
             try:
-                proc.wait(timeout=budget)
-            except subprocess.TimeoutExpired:
-                log(f"GeoIP refresh exceeded {budget}s; terminating it")
-                proc.terminate()
                 try:
-                    proc.wait(timeout=15)
+                    proc.wait(timeout=budget)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    log(f"GeoIP refresh exceeded {budget}s; terminating it")
+            finally:
+                # ALSO on SystemExit/KeyboardInterrupt (the SIGTERM handler raises SystemExit, which
+                # `except Exception` never sees): never leave the child downloading on its own
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
     except Exception as exc:
         log(f"GeoIP refresh failed: {exc}")
 

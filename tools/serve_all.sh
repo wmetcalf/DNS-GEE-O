@@ -35,7 +35,7 @@ GEOIP_SEED_DIR="${DNSGEEO_GEOIP_SEED_DIR:-/geoip}"
 # start), a `docker stop` during that window was dropped, docker waited out its stop timeout
 # and SIGKILLed the container (exit 137). The traps go in before anything slow, and the slow
 # work runs as a background child under `wait`, which a trapped signal interrupts.
-API_PID=""; MCP_PID=""; REFRESH_PID=""; INIT_PID=""
+API_PID=""; MCP_PID=""; REFRESH_PID=""; INIT_PID=""; INIT_BG_PID=""
 CLEANED=""
 # A recorded PID is often only the TOP of a tree — the refresh is subshell -> flock -> python —
 # and a bare kill of the top would leave python to be SIGKILLed by the kernel with its
@@ -57,7 +57,7 @@ kill_tree() {  # $1 pid
 cleanup() {
   [ -n "$CLEANED" ] && return 0
   CLEANED=1
-  for p in "$API_PID" "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "${PROBE_PID:-}"; do
+  for p in "$API_PID" "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "$INIT_BG_PID" "${PROBE_PID:-}"; do
     kill_tree "$p"
   done
 }
@@ -75,7 +75,7 @@ on_signal() {
   STOPPING=1
   if [ -n "$API_PID" ]; then
     kill "$API_PID" 2>/dev/null || true
-    for p in "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "${PROBE_PID:-}"; do kill_tree "$p"; done
+    for p in "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "$INIT_BG_PID" "${PROBE_PID:-}"; do kill_tree "$p"; done
   else
     cleanup; exit 0
   fi
@@ -194,28 +194,47 @@ locked_refresh() {  # runs data_refresh.py under the lock; args pass through
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
     return "$rc"; }
 }
-# the stale-temp sweep and the image->volume sync, serialised across replicas like every other
-# writer of the volume
-if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
-  # in the BACKGROUND under `wait`: a foreground flock waiting on another replica's refresh
-  # would defer the TERM trap for up to 600 s (a docker stop would be SIGKILLed, exit 137)
-  ( if ! flock -n 9; then echo "waiting for the refresh lock (another replica is refreshing the shared volume)…" >&2; flock -w 600 9 || { echo "warning: refresh lock held for 600s; sweep and image data sync skipped this start" >&2; exit 0; }; fi
-    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; exit 0 ) 9>>"$REFRESH_LOCK" &
+# STARTUP WORK ON THE SHARED VOLUME — the stale-temp sweep, the image->volume sync and the
+# initial data fetch — all serialised on the refresh lock. When NO other replica holds the lock
+# it runs in the foreground (under `wait`, so a stop still interrupts it) and the API binds once
+# the data is in place. When another replica IS producing the volume's data right now, this
+# replica does not sit unbound behind it for up to an hour (unhealthy to docker, invisible to
+# nginx): the same work is queued in the background, the API binds at once and serves what the
+# volume has, and the queued refresh finds fresh data when its turn comes and skips.
+startup_volume_work() {
+  # the stale-temp sweep and the image->volume sync, serialised across replicas like every other
+  # writer of the volume
+  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
+    # in the BACKGROUND under `wait`: a foreground flock waiting on another replica's refresh
+    # would defer the TERM trap for up to 600 s (a docker stop would be SIGKILLed, exit 137)
+    ( if ! flock -n 9; then echo "waiting for the refresh lock (another replica is refreshing the shared volume)…" >&2; flock -w 600 9 || { echo "warning: refresh lock held for 600s; sweep and image data sync skipped this start" >&2; exit 0; }; fi
+      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; exit 0 ) 9>>"$REFRESH_LOCK" &
+    INIT_PID=$!
+    wait "$INIT_PID" || true
+    INIT_PID=""
+  else
+    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
+  fi
+
+  # Initial data fetch: whatever is MISSING or older than DNSGEEO_DATA_REFRESH_HOURS is fetched;
+  # what the volume already holds fresh is kept — that is what makes the named volume "fetched
+  # once" across restarts (a forced refresh here pulled ~57 MB of lists on every start of every
+  # replica). DNSGEEO_STARTUP_FORCE_REFRESH=1 restores the unconditional re-download.
+  if [ "$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)" != "1" ]; then
+    DNSGEEO_DATA_FORCE_REFRESH="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)" locked_refresh &
+    INIT_PID=$!
+    wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
+    INIT_PID=""
+  fi
+}
+if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
+  echo "another replica holds the refresh lock: binding the API now, startup work queued in the background" >&2
+  startup_volume_work 2>&1 | while IFS= read -r line; do echo "[startup] $line"; done >&2 &
+  INIT_BG_PID=$!
+else
+  startup_volume_work &
   INIT_PID=$!
   wait "$INIT_PID" || true
-  INIT_PID=""
-else
-  sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
-fi
-
-# Initial data fetch: whatever is MISSING or older than DNSGEEO_DATA_REFRESH_HOURS is fetched;
-# what the volume already holds fresh is kept — that is what makes the named volume "fetched
-# once" across restarts (a forced refresh here pulled ~57 MB of lists on every start of every
-# replica). DNSGEEO_STARTUP_FORCE_REFRESH=1 restores the unconditional re-download.
-if [ "$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)" != "1" ]; then
-  DNSGEEO_DATA_FORCE_REFRESH="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)" locked_refresh &
-  INIT_PID=$!
-  wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
   INIT_PID=""
 fi
 
