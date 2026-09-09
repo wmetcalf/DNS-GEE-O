@@ -47,7 +47,9 @@ descendants() {  # $1 pid -> prints every descendant pid, deepest first (same /p
     for c in /proc/[0-9]*; do
       st=""; { IFS= read -r st < "$c/stat"; } 2>/dev/null || continue
       st="${st##*) }"; set -- "$1" $st; cp="$3"; set -- "$1"
-      [ "$cp" = "$1" ] && { descendants "${c#/proc/}"; echo "${c#/proc/}"; }
+      # the recursion runs in a SUBSHELL: POSIX sh has no `local`, and a recursive call in the
+      # same shell would clobber this loop's c before the echo below
+      [ "$cp" = "$1" ] && { ( descendants "${c#/proc/}" ); echo "${c#/proc/}"; }
     done
   fi
 }
@@ -240,7 +242,10 @@ startup_volume_work() {
 }
 if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
   echo "another replica holds the refresh lock: binding the API now, startup work queued in the background" >&2
-  startup_volume_work 2>&1 | while IFS= read -r line; do echo "[startup] $line"; done >&2 &
+  # ONE subshell owns the whole pipeline, so $! is the parent of both the work and its log
+  # prefixer and kill_tree from it reaches flock/python ($! of a bare background pipeline would
+  # be the prefixer alone — a sibling, not a parent)
+  ( startup_volume_work 2>&1 | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
   INIT_BG_PID=$!
 else
   startup_volume_work &

@@ -75,7 +75,10 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            proc.wait()
+            _, err = proc.communicate()   # drain what the binary said before it wedged: that is the diagnostic
+            if err:
+                sys.stderr.write("[dnsgeeo] " + err.decode("utf-8", "replace").rstrip()[-4000:].replace("\n", "\n[dnsgeeo] ") + "\n")
+                sys.stderr.flush()
             raise ResolveTimeout(f"dnsgeeo did not finish within {resolve_timeout()}s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, args, output=out, stderr=err)
