@@ -203,6 +203,11 @@ def _binary_config(key: str, flagged: Optional[FrozenSet[str]] = None) -> Option
             if ck in _CONFIG_INT_KEYS:
                 if not re.fullmatch(r"[+-]?[0-9]+", v) or not (-(1 << 63) <= int(v) < (1 << 63)):   # strconv.Atoi: ASCII digits, int64 range
                     raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a whole number; the binary refuses to start on it")
+            if ck in ("city-db", "asn-db") and v and "psl-private-list" not in flagged and not os.path.isfile(v):
+                # main.go opens both databases for a resolve (never for --psl-private-list): "DB error: open <path>" -> exit 1.
+                # install.sh writes city-db= whether or not it downloaded the .mmdb (that needs MAXMIND_LICENSE_KEY)
+                raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck}={v} is not a file; the binary exits on it (DB error)")
+            if ck in _CONFIG_INT_KEYS:
                 if ck == "db-update-hours" and int(v) < 0 and "psl-private-list" not in (flagged or ()):   # main.go: "--db-update-hours cannot be negative" -> exit 2 — a rule AFTER the --psl-private-list early return, so that command line never meets it
                     raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} cannot be negative; the binary refuses to start on it")
         return last.get(key, (None, None))[1]
@@ -451,6 +456,11 @@ def dnsgeeo_args(
             args += ["--whois-python", py]
         if whois_timeout_ms is not None:
             args += ["--whois-timeout-ms", str(whois_timeout_ms)]
+    # ALWAYS the server's: an output= line in the config file sent the JSON to that file and nothing to stdout (a
+    # permanent 500), and a db-update-hours= line ran the binary's own GeoLite2 auto-update inside a REQUEST (and exited
+    # 1 without a MaxMind key) — the server's data refresh owns the databases. Both flags name the key, so the file's
+    # value is never parsed for either
+    args += ["--output=", "--db-update-hours", "0"]
     return args
 
 
@@ -510,7 +520,7 @@ def psl_args(
     whois_python: Optional[str] = None,
     whois_timeout_ms: Optional[int] = None,
 ) -> List[str]:
-    args = [_default_dnsgeeo_bin(), "--psl-private-list"]
+    args = [_default_dnsgeeo_bin(), "--psl-private-list", "--output="]   # --output=: stdout, whatever the config file says (see dnsgeeo_args)
     if pretty:
         args.append("--pretty")
     tool = whois_tool or os.environ.get("DNSGEEO_WHOIS_TOOL", "").strip()   # the same configured helper as run_dnsgeeo: without it the binary auto-detects ./tools/whois_rdap.py relative to its cwd, or exits 2

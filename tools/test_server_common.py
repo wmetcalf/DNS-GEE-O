@@ -702,7 +702,22 @@ class Round36Tests(unittest.TestCase):
             open(conf, "w").write("db-update-hours=-1\n")   # main.go refuses this AFTER the --psl-private-list early return: the PSL command line never meets it
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 self.assertEqual(c.get("/psl-private-list").status_code, 200); rb.assert_called_once()
-                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)   # /resolve does reach it
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)   # the server owns the key now (--db-update-hours 0 on every resolve): the line is never parsed
+                with self.assertRaises(server_common.BinaryConfigError):
+                    server_common.check_binary_config()   # a command line naming no flag would reach main.go's refusal
+            # keys the SERVER owns on every command line: output= sent the JSON to a file (stdout empty -> a permanent 500) and
+            # db-update-hours= ran the binary's GeoLite2 auto-update inside a request (exit 1 without a MaxMind key)
+            open(conf, "w").write(f"output={d}/out.json\ndb-update-hours=24\ncity-db={conf}\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+                a = rb.call_args.args[0]; self.assertIn("--output=", a); self.assertEqual(a[a.index("--db-update-hours") + 1], "0")
+                self.assertEqual(c.get("/psl-private-list").status_code, 200); self.assertIn("--output=", rb.call_args.args[0])
+            # a database the file names must exist: main.go opens it for a resolve ("DB error", exit 1) but never for the PSL list
+            open(conf, "w").write("city-db=/nonexistent/GeoLite2-City.mmdb\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
+                self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                self.assertEqual(c.get("/psl-private-list").status_code, 200); rb.assert_called_once()
             open(conf, "w").write("pretty=yes\n")   # the PSL surfaces judge THEIR command line: --pretty is never passed by the REST route
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
