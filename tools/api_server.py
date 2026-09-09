@@ -100,19 +100,17 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
     if dns is None:
         try:
             check_dns_allowed(effective_dns(None))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
-            check_doh_compatible(effective_dns(None), None)   # ... and be usable under the SERVER's DoH setting
+            check_doh_compatible(effective_dns(None), req.doh)   # ... and be usable under the doh THIS request runs with (the caller's, else the server's)
         except BinaryConfigError as exc:
             _log.error("%s", exc)
             raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
         except ValueError as exc:
-            _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
-            raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not usable (see the server log)") from exc
-        if req.doh is not None:
-            try:   # the CALLER's doh against the server default: a client-side choice, answered 400 — not a misconfiguration and not an error log per request
-                check_doh_compatible(effective_dns(None), req.doh)
-            except ValueError as exc:
-                # the check's text names the SERVER's default resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays out of the body
-                raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: turn it {'off' if req.doh else 'on'} or name an allowed resolver in dns") from exc
+            if req.doh is None:   # the server's own setting cannot use the server's own default: a misconfiguration, logged by name
+                _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
+                raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not usable (see the server log)") from exc
+            # the CALLER's doh against the server default: a client-side choice, answered 400 — not a misconfiguration and not an error log
+            # per request; and a default the server's setting could not use IS usable under a doh the caller chose (an https:// default with doh=true)
+            raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: turn it {'off' if req.doh else 'on'} or name an allowed resolver in dns") from exc
     try:
         results = run_dnsgeeo(
             domains=domains,

@@ -562,7 +562,11 @@ def save_cache(path, data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
-        os.chmod(tmp, 0o644)   # mkstemp is 0600; keep the file world-readable like before (the CLI and the API may share it under different users)
+        try:   # keep the PREVIOUS file's mode: a cache an operator made 0600 must not become 0644 on the first rewrite (mkstemp is 0600; a new file is 0644 as before)
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = 0o644
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -788,7 +792,7 @@ def main():
     results = []
     for domain in inputs:
         if domain in invalid:
-            results.append({"domain": domain, "error": "invalid hostname"})
+            results.append({"domain": domain, "error": "invalid hostname", "whois_error": "invalid hostname"})   # whois_error is the field the Go wrapper forwards (whois_tool.go); "error" alone vanished in the CLI/API output
             continue
         root = domain_to_root.get(domain, "")
         root_entry, cache_hit = root_results.get(root, ({"domain": root}, False))

@@ -85,21 +85,19 @@ def dnsgeeo_resolve(
     except BinaryConfigError as exc:   # the binary's config file is one it refuses: the server's fault, said generically to the caller
         _log.error("%s", exc)
         raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
-    if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under DoH
+    if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under the doh this call runs with
         try:
-            check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), None)
+            check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), doh)
         except BinaryConfigError as exc:
             _log.error("%s", exc)
             raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
         except ValueError as exc:
-            # the detail names the SERVER's own resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays in the log, as /resolve keeps it
-            _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
-            raise ValueError("server misconfigured: the default resolver is not usable (see the server log)") from None
-        if doh is not None:
-            try:   # the CALLER's doh against the server default: the caller's error, named to the caller (the resolver itself is not)
-                check_doh_compatible(effective_dns(None), doh)
-            except ValueError:
-                raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
+            if doh is None:
+                # the detail names the SERVER's own resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays in the log, as /resolve keeps it
+                _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
+                raise ValueError("server misconfigured: the default resolver is not usable (see the server log)") from None
+            # the CALLER's doh against the server default: the caller's error, named to the caller (the resolver itself is not)
+            raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
     domains = normalize_domains(domains)   # the names as the binary splits them: validated one by one, the caller's error by name
     check_batch(domains)
     try:

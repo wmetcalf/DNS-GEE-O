@@ -522,6 +522,29 @@ class Round36Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
 
+    def test_default_is_validated_under_the_callers_doh(self):
+        c = self._client()
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write("dns=https://dns.google/dns-query\ndoh=false\n")   # the binary's file: a DoH URL, DoH off
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 500)                # under the server's setting the default is unusable
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "doh": True}).status_code, 200)   # under the caller's doh it IS usable: the request runs
+                    args = rb.call_args.args[0]; self.assertIn("--doh=true", args)
+                    r = c.post("/resolve", json={"domains": ["example.com"], "doh": False}); self.assertEqual(r.status_code, 400); self.assertNotIn("dns.google", r.text)
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write("dns=https://dns.google/dns-query\ndoh=false\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.mcp_server.run_dnsgeeo", return_value=[]) as rd:
+                fn(domains=["example.com"], doh=True); rd.assert_called()
+                with self.assertRaises(ValueError) as cm:
+                    fn(domains=["example.com"])
+                self.assertIn("server misconfigured", str(cm.exception))
+
     def test_a_config_file_the_binary_refuses_is_a_500_not_a_pass(self):
         c = self._client()
         with tempfile.TemporaryDirectory() as d:
