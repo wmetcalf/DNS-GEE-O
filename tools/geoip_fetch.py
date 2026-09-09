@@ -38,6 +38,15 @@ def download_timeout() -> int:
         return 180
 
 
+def declared_length(declared, url):
+    """The same rule as data_refresh._copy_with_deadline: http.client keeps trailing whitespace and joins
+    repeated headers ("100, 100") — one distinct value is the length; differing values refuse the body."""
+    values = sorted({v.strip() for v in declared.split(",")} - {""}) if declared else []
+    if len(values) > 1:
+        raise OSError(f"{url}: conflicting Content-Length headers {values}; refusing the body")
+    return int(values[0]) if values and values[0].isdigit() else None
+
+
 def download_and_extract(edition_id, license_key, dest_path):
     # Build URL without license key (security: don't put secrets in URLs)
     url = (
@@ -60,7 +69,7 @@ def download_and_extract(edition_id, license_key, dest_path):
             # body where read() raised IncompleteRead
             deadline = time.monotonic() + download_total_budget()
             declared = response.getheader("Content-Length")
-            expected = int(declared) if declared and declared.isdigit() else None
+            expected = declared_length(declared, url)
             total = 0
             while True:
                 buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)

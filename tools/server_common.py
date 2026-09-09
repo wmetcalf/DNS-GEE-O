@@ -32,8 +32,11 @@ def _redact(text: str) -> str:
 # The resolvers a REQUEST may name. The binary passes any https:// URL straight to its DoH transport
 # and any host:port to its UDP/TCP resolver, so an unauthenticated caller of /resolve or the MCP tool
 # could make this server POST to an attacker-chosen internal host, or port-scan through it.
-# Operators extend the list with DNSGEEO_ALLOWED_DNS (comma-separated host:port or https:// URLs);
-# an unset or empty variable keeps the built-in set. The CLI/runner itself is not restricted.
+# DNSGEEO_ALLOWED_DNS (comma-separated host:port or https:// URLs) REPLACES the built-in set — list the
+# public ones too if callers may still name them; an unset or empty variable keeps the built-in set.
+# A request that names NO resolver uses DNSGEEO_DEFAULT_DNS when set (validated against the same list),
+# else the binary's own default (8.8.8.8/8.8.4.4 — public egress a restricted allowlist alone does NOT
+# stop: set DNSGEEO_DEFAULT_DNS too). The CLI/runner itself is not restricted.
 _DEFAULT_ALLOWED_DNS = ("8.8.8.8:53", "8.8.4.4:53", "9.9.9.9:53",
                         "https://dns.google/dns-query", "https://dns.quad9.net/dns-query")
 
@@ -48,6 +51,16 @@ def _norm_dns(entry: str) -> str:
 def allowed_dns() -> set:
     raw = os.environ.get("DNSGEEO_ALLOWED_DNS", "").strip()
     return {_norm_dns(x) for x in (raw.split(",") if raw else _DEFAULT_ALLOWED_DNS) if x.strip()}
+
+
+def default_dns() -> Optional[str]:
+    """The resolver(s) a request that names none is sent to (DNSGEEO_DEFAULT_DNS), or None = the binary's own."""
+    return os.environ.get("DNSGEEO_DEFAULT_DNS", "").strip() or None
+
+
+def effective_dns(requested: Optional[str]) -> Optional[str]:
+    """What run_dnsgeeo will pass: the request's value, else the server default, else nothing."""
+    return requested or default_dns()
 
 
 def check_dns_allowed(dns: Optional[str]) -> None:
@@ -187,6 +200,7 @@ def run_dnsgeeo(
 
     args = [_default_dnsgeeo_bin(), "--list", ",".join(domains)]
 
+    dns = effective_dns(dns)   # a request naming no resolver goes to DNSGEEO_DEFAULT_DNS when set
     if dns:
         args += ["--dns", dns]
     if timeout_ms is not None:

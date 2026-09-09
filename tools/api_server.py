@@ -10,14 +10,18 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import ResolveTimeout, check_dns_allowed, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from tools.server_common import ResolveTimeout, check_dns_allowed, effective_dns, run_dnsgeeo, run_dnsgeeo_psl_private_list
 except ImportError:
     import server_common
-    from server_common import ResolveTimeout, check_dns_allowed, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from server_common import ResolveTimeout, check_dns_allowed, effective_dns, run_dnsgeeo, run_dnsgeeo_psl_private_list
+
+
+MAX_DOMAINS = 5000            # the whole list is one --list argument: Linux caps a single argv string at 128 KiB
+MAX_DOMAINS_CHARS = 100_000   # (a caller would otherwise get a bare 500 for an oversized batch)
 
 
 class ResolveRequest(BaseModel):
-    domains: List[str] = Field(..., min_length=1)
+    domains: List[str] = Field(..., min_length=1, max_length=MAX_DOMAINS)   # the list becomes ONE argv element (see MAX_DOMAINS_CHARS)
     dns: Optional[str] = None
     timeout_ms: Optional[int] = None
     parallel: Optional[int] = None
@@ -73,10 +77,17 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         # server-configured only (DNSGEEO_CITY_DB / DNSGEEO_ASN_DB): a caller-supplied path was a
         # filesystem-existence oracle (an existing file -> the binary's DB error -> 500; a missing one -> 200)
         raise HTTPException(status_code=400, detail="city_db/asn_db are server-configured; they cannot be set per request")
+    if sum(len(d) for d in req.domains) + len(req.domains) > MAX_DOMAINS_CHARS:
+        raise HTTPException(status_code=413, detail=f"domains list too large: at most {MAX_DOMAINS} names / {MAX_DOMAINS_CHARS} characters per request")
     try:
         check_dns_allowed(req.dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        check_dns_allowed(effective_dns(req.dns))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
+    except ValueError as exc:
+        _log.error("DNSGEEO_DEFAULT_DNS is not on the allowlist: %s", exc)
+        raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not on the allowlist (see the server log)") from exc
     try:
         results = run_dnsgeeo(
             domains=req.domains,

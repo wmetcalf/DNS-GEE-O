@@ -218,5 +218,33 @@ class RequestSurfaceTests(unittest.TestCase):
             fn(domains=["example.com"], dns="https://10.0.0.7:8500/x")
 
 
+class DefaultDnsAndBoundsTests(unittest.TestCase):
+    def test_default_dns_reaches_the_binary_and_must_be_allowed(self):
+        from unittest.mock import patch
+        os.environ["DNSGEEO_DEFAULT_DNS"] = "9.9.9.9:53"
+        try:
+            with patch("tools.server_common._run_binary", return_value=b"[]") as m:
+                server_common.run_dnsgeeo(["example.com"])
+                a = m.call_args.args[0]; self.assertIn("--dns", a); self.assertIn("9.9.9.9:53", a)
+            os.environ["DNSGEEO_ALLOWED_DNS"] = "10.0.0.53:53"
+            with self.assertRaises(ValueError):
+                server_common.check_dns_allowed(server_common.effective_dns(None))   # the default must pass the operator's list
+        finally:
+            os.environ.pop("DNSGEEO_DEFAULT_DNS"); os.environ.pop("DNSGEEO_ALLOWED_DNS", None)
+
+    def test_domains_bound(self):
+        from unittest.mock import patch
+        try:
+            from fastapi.testclient import TestClient
+            from tools.api_server import app
+            client = TestClient(app, raise_server_exceptions=False)
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"fastapi test client unavailable: {exc}")
+        with patch("tools.server_common._run_binary", return_value=b"[]"):
+            self.assertEqual(client.post("/resolve", json={"domains": ["a%05d.example.com" % i for i in range(10000)]}).status_code, 422)
+            self.assertEqual(client.post("/resolve", json={"domains": ["x" * 60 + ".example.com"] * 2000}).status_code, 413)
+            self.assertEqual(client.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()
