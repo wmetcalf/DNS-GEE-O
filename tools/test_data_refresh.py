@@ -45,8 +45,6 @@ class PSLPrivateEntryTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ContentLengthTests(unittest.TestCase):
@@ -236,3 +234,7 @@ class Round36PslTests(unittest.TestCase):
         self.assertEqual(disagree[:5], [], f"{len(disagree)} disagreements")
         self.assertEqual([k for k, v in a.items() if "@" in v or "<" in v], [])
         self.assertTrue(a.get("appspot.com", "").startswith("Google"), a.get("appspot.com"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -83,11 +83,16 @@ def dnsgeeo_resolve(
     check_doh_compatible(dns, doh)
     if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under DoH
         try:
-            check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), doh)
+            check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), None)
         except ValueError as exc:
             # the detail names the SERVER's own resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays in the log, as /resolve keeps it
             _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
             raise ValueError("server misconfigured: the default resolver is not usable (see the server log)") from None
+        if doh is not None:
+            try:   # the CALLER's doh against the server default: the caller's error, named to the caller (the resolver itself is not)
+                check_doh_compatible(effective_dns(None), doh)
+            except ValueError:
+                raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
     check_batch(domains)
     try:
         results = run_dnsgeeo(

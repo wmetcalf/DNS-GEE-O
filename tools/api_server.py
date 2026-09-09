@@ -94,10 +94,15 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
     if dns is None:
         try:
             check_dns_allowed(effective_dns(None))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
-            check_doh_compatible(effective_dns(None), req.doh)   # ... and be usable under the effective DoH setting
+            check_doh_compatible(effective_dns(None), None)   # ... and be usable under the SERVER's DoH setting
         except ValueError as exc:
             _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
             raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not usable (see the server log)") from exc
+        if req.doh is not None:
+            try:   # the CALLER's doh against the server default: a client-side choice, answered 400 — not a misconfiguration and not an error log per request
+                check_doh_compatible(effective_dns(None), req.doh)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: {exc}") from exc
     try:
         results = run_dnsgeeo(
             domains=req.domains,

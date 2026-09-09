@@ -446,6 +446,32 @@ class Round36Tests(unittest.TestCase):
                 fn(domains=["example.com"])
         self.assertEqual(str(cm.exception), "server misconfigured: the default resolver is not usable (see the server log)")
 
+    def test_callers_doh_against_the_default_is_400_not_500(self):
+        c = self._client()
+        with patch.dict(os.environ, {"DNSGEEO_DOH": "true", "DNSGEEO_DEFAULT_DNS": "https://dns.google/dns-query"}):
+            with patch("tools.server_common._run_binary", return_value=b"[]"):
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
+                r = c.post("/resolve", json={"domains": ["example.com"], "doh": False})
+        self.assertEqual(r.status_code, 400); self.assertIn("doh=false", r.json()["detail"])
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with patch.dict(os.environ, {"DNSGEEO_DOH": "true", "DNSGEEO_DEFAULT_DNS": "https://dns.google/dns-query"}):
+            with self.assertRaises(ValueError) as cm:
+                fn(domains=["example.com"], doh=False)
+        self.assertIn("doh=false", str(cm.exception)); self.assertNotIn("dns.google", str(cm.exception))
+
+    def test_config_lines_split_like_bufio_scanlines(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf")
+            with open(conf, "wb") as fh:
+                fh.write(b"dns=8.8.8.8:53\rdns=9.9.9.9:53\r\ndoh=true\r\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                self.assertEqual(server_common._binary_config("dns"), "8.8.8.8:53\rdns=9.9.9.9:53")   # a lone \r is NOT a line break to the binary
+                self.assertEqual(server_common._binary_config("doh"), "true")                       # one trailing \r dropped
+
     def test_trailing_comma_in_dns_list_is_accepted(self):
         with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "8.8.8.8:53"}):
             server_common.check_dns_allowed("8.8.8.8:53,")

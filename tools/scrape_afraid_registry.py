@@ -123,7 +123,7 @@ def scrape_all(delay=DEFAULT_DELAY, max_pages=None):
 
         if not domains:
             print("no domains found, stopping", file=sys.stderr)
-            complete = total_pages is None or page >= total_pages   # an empty page BEFORE the last one is a truncated scrape
+            complete = total_pages is not None and page >= total_pages   # an empty page is the registry's end only when the page count is KNOWN and reached: with an unparsable title, an empty page is just as likely a soft-block
             break
 
         public_count = 0

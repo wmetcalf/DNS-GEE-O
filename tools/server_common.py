@@ -104,8 +104,8 @@ def _binary_config(key: str) -> Optional[str]:
     binary's file is what decides then: the guards must read it the same way."""
     for path in _config_paths():
         try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines()
+            with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+                lines = [ln[:-1] if ln.endswith("\r") else ln for ln in fh.read().split("\n")]   # bufio.ScanLines: '\n' only, one trailing '\r' dropped (splitlines() would also break on \r, \v, \f, U+2028…)
         except OSError:
             continue
         found = None

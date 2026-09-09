@@ -28,6 +28,13 @@ class Round35ScrapeTests(unittest.TestCase):
             domains, complete = scr.scrape_all(delay=0)
         self.assertEqual(domains, ["a.com"]); self.assertFalse(complete)
 
+    def test_empty_page_with_unknown_page_count_is_not_complete(self):
+        blank = "<html><head><title>Domain Registry</title></head><body><table></table></body></html>"
+        pages = {1: _page(1, 0, [("a.com", "public")]).replace("<title>Page 1 of 0</title>", "<title>Domain Registry</title>"), 2: blank}
+        with patch.object(scr, "fetch_page", lambda page, delay: pages.get(page)), patch.object(scr.time, "sleep", lambda s: None):
+            domains, complete = scr.scrape_all(delay=0)
+        self.assertEqual(domains, ["a.com"]); self.assertFalse(complete)
+
     def test_full_scrape_is_complete(self):
         pages = {1: _page(1, 2, [("a.com", "public")]), 2: _page(2, 2, [("b.com", "public")])}
         with patch.object(scr, "fetch_page", lambda page, delay: pages[page]), patch.object(scr.time, "sleep", lambda s: None):
