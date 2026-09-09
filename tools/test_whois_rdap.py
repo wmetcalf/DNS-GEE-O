@@ -2,6 +2,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import subprocess
+import json
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +92,46 @@ class Round36WhoisTests(unittest.TestCase):
                 self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
         finally:
             os.umask(old)
+
+    def test_save_cache_rewrites_in_place_when_the_directory_refuses_a_temp_file(self):
+        # a service user that owns the cache FILE in a root-owned directory (/var/cache): the write-then-rename needs
+        # a temp file the directory refuses; the previous in-place open worked there and must keep working
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json"); open(p, "w").write('{"old": 1}'); os.chmod(p, 0o600)
+            os.chmod(d, 0o555)
+            try:
+                whois_rdap.save_cache(p, {"new": 2})
+                self.assertEqual(json.load(open(p)), {"new": 2})
+                self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)   # the file's own mode, untouched
+                with self.assertRaises(OSError):   # no file to rewrite either: the caller's problem, said as OSError
+                    whois_rdap.save_cache(os.path.join(d, "absent.json"), {"x": 1})
+            finally:
+                os.chmod(d, 0o755)
+
+    def test_a_cache_that_cannot_be_saved_does_not_cost_the_results(self):
+        # main() prints the results it collected even when the cache store refuses the write (a warning on stderr):
+        # the lookup itself is stubbed (no network), the refusal is a real 0555 directory with no file to rewrite
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        import io, contextlib
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o555)
+            try:
+                out = io.StringIO(); err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                     patch.object(sys, "argv", ["whois_rdap.py", "--cache-path", os.path.join(d, "absent.json"), "--timeout", "1", "example.com"]), \
+                     patch.object(whois_rdap, "rdap_lookup", lambda root, timeout: ("https://rdap.example/domain/" + root, {"ldhName": root, "entities": [], "events": []})), \
+                     patch.object(whois_rdap, "whois_lookup", lambda root: ({"registrar": "stub"}, None)):   # the lookups stubbed: no network, a fresh payload that dirties the cache
+                    try:
+                        whois_rdap.main()
+                    except SystemExit as e:
+                        self.assertIn(e.code, (0, None))
+                self.assertTrue(out.getvalue().strip().startswith("["), out.getvalue()[:80])
+                self.assertIn("whois cache not saved", err.getvalue())
+            finally:
+                os.chmod(d, 0o755)
 
     def test_save_cache_writes_through_a_symlink(self):
         with tempfile.TemporaryDirectory() as d:

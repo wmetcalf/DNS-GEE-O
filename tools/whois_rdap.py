@@ -559,7 +559,22 @@ def save_cache(path, data):
     # write-then-rename: up to DNSGEEO_WHOIS_WORKERS x the API's thread pool of these helpers share one
     # cache file, and an in-place truncate+write under another writer left a sparse, unparseable file
     # that load_cache then discarded forever
-    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    except PermissionError:
+        # the DIRECTORY refuses a temp file (a root-owned /var/cache with a cache the service user owns): the rename
+        # cannot happen, but the file itself can still be rewritten in place — under a lock, so the concurrent
+        # helpers that motivated the rename do not interleave; a reader that lands mid-write sees an unparseable
+        # file for that one read (load_cache returns {}) instead of losing the cache for good
+        if not os.path.isfile(path) or not os.access(path, os.W_OK):
+            raise
+        import fcntl
+        with open(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "w", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            body = json.dumps(data)   # serialised BEFORE the truncate: a failing dump must not leave an empty cache
+            handle.truncate(0)
+            handle.write(body)
+        return
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
@@ -831,7 +846,10 @@ def main():
         results.append(entry)
 
     if cache_dirty and not args.no_cache:
-        save_cache(cache_path, cache)
+        try:
+            save_cache(cache_path, cache)
+        except OSError as exc:   # the cache is an optimisation: a store that refuses it must not cost the caller the results just collected
+            print(f"warning: whois cache not saved to {cache_path}: {exc}", file=sys.stderr)
 
     if args.pretty:
         print(json.dumps(results, indent=2, sort_keys=False))
