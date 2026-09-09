@@ -448,10 +448,12 @@ def refresh_geoip(refresh_hours):
             # force (0) and missing-only (never) are this run's decisions and override; otherwise the
             # operator's DNSGEEO_GEOIP_REFRESH_HOURS stands (geoip_fetch's own default, 96, when unset) —
             # stamping the daily cadence over it re-downloaded both editions every day on one key
-            if refresh_hours <= 0 or refresh_hours >= 10**9 or not env.get("DNSGEEO_GEOIP_REFRESH_HOURS", "").strip():
-                env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours) if refresh_hours <= 0 or refresh_hours >= 10**9 else env.pop("DNSGEEO_GEOIP_REFRESH_HOURS", None) or ""
-                if not env["DNSGEEO_GEOIP_REFRESH_HOURS"]:
-                    del env["DNSGEEO_GEOIP_REFRESH_HOURS"]   # unset: geoip_fetch's documented default (96 h)
+            operator = env.pop("DNSGEEO_GEOIP_REFRESH_HOURS", "").strip()   # whitespace-only = unset
+            if refresh_hours <= 0 or refresh_hours >= 10**9:
+                env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours)
+            elif operator:
+                env["DNSGEEO_GEOIP_REFRESH_HOURS"] = operator   # the operator's cadence, stripped
+            # else: unset -> geoip_fetch's documented default (96 h)
             # its OWN total budget (two ~70 MB archives + extraction), not a multiple of the
             # per-download socket timeout; on expiry TERM first so the child's handler removes
             # its temporaries, KILL only if it ignores that
@@ -465,6 +467,8 @@ def refresh_geoip(refresh_hours):
             try:
                 try:
                     proc.wait(timeout=budget)
+                    if proc.returncode != 0:   # a child that died (a bad knob, a failed download) must not read as a fine refresh
+                        log(f"warning: GeoIP refresh exited with status {proc.returncode} (see the lines above); the databases were not refreshed")
                 except subprocess.TimeoutExpired:
                     log(f"GeoIP refresh exceeded {budget}s; terminating it")
             finally:

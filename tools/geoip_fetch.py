@@ -126,7 +126,12 @@ def main():
 
     city_db = os.environ.get("DNSGEEO_CITY_DB", "/app/data/GeoLite2-City.mmdb")
     asn_db = os.environ.get("DNSGEEO_ASN_DB", "/app/data/GeoLite2-ASN.mmdb")
-    refresh_hours = int(os.environ.get("DNSGEEO_GEOIP_REFRESH_HOURS", "96") or "96")
+    raw = os.environ.get("DNSGEEO_GEOIP_REFRESH_HOURS", "").strip()
+    try:
+        refresh_hours = int(raw) if raw else 96
+    except ValueError:   # tolerant like every other numeric knob here: an operator's typo must not freeze GeoIP forever
+        print(f"warning: DNSGEEO_GEOIP_REFRESH_HOURS={raw!r} is not a whole number of hours; using 96", file=sys.stderr, flush=True)
+        refresh_hours = 96
     force_refresh = os.environ.get("DNSGEEO_GEOIP_FORCE_DOWNLOAD", "0") == "1"
 
     needs_city = force_refresh or needs_refresh(city_db, refresh_hours)

@@ -70,10 +70,10 @@ def _load_afraid_public_domains():
     if _AFRAID_PUBLIC_DOMAINS is not None:
         return _AFRAID_PUBLIC_DOMAINS
 
-    candidates = [
+    candidates = [   # the configured path FIRST, like _get_psl: the image's baked copy always exists in the container and used to win over it
+        os.getenv("DNSGEEO_AFRAID_DOMAINS_PATH", ""),
         os.path.join(os.path.dirname(__file__), "..", "data", "afraid_public_domains.txt"),
         os.path.join(os.path.dirname(__file__), "data", "afraid_public_domains.txt"),
-        os.getenv("DNSGEEO_AFRAID_DOMAINS_PATH", ""),
     ]
     for path in candidates:
         if not path:

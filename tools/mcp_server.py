@@ -13,7 +13,7 @@ except ImportError:
 # collapsed every client behind one NAT onto one replica; least_conn broke every second request
 # with 404). A tool server needs no server-initiated traffic, so every request stands alone and
 # any replica can answer it. Clients that send an mcp-session-id are accepted; none is issued.
-app = FastMCP("DNS-GEE-O MCP", stateless_http=True)
+app = FastMCP("DNS-GEE-O MCP")   # stateless_http is passed to run() below: the constructor form is deprecated in fastmcp 2.14
 
 
 @app.tool()
@@ -102,4 +102,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default=os.getenv("DNSGEEO_MCP_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.getenv("DNSGEEO_MCP_PORT", "9090")))
     args = parser.parse_args()
-    app.run(transport="http", host=args.host, port=args.port)
+    # STATELESS is what lets the -lb stack balance the MCP upstream by load (tools/nginx-lb.conf):
+    # keep this argument with the transport, the supported spelling (fastmcp >= 2.14 deprecates it on
+    # the constructor, where a silent drop would make the server stateful again and 404 every second request)
+    app.run(transport="http", host=args.host, port=args.port, stateless_http=True)
