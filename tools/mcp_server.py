@@ -85,7 +85,9 @@ def dnsgeeo_resolve(
         try:
             check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), doh)
         except ValueError as exc:
-            raise ValueError(f"server misconfigured: the default resolver is not usable ({exc})") from exc
+            # the detail names the SERVER's own resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays in the log, as /resolve keeps it
+            _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
+            raise ValueError("server misconfigured: the default resolver is not usable (see the server log)") from None
     check_batch(domains)
     try:
         results = run_dnsgeeo(

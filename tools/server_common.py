@@ -34,9 +34,12 @@ def _redact(text: str) -> str:
 # could make this server POST to an attacker-chosen internal host, or port-scan through it.
 # DNSGEEO_ALLOWED_DNS (comma-separated host:port or https:// URLs) REPLACES the built-in set — list the
 # public ones too if callers may still name them; an unset or empty variable keeps the built-in set.
-# A request that names NO resolver uses DNSGEEO_DEFAULT_DNS when set (validated against the same list),
-# else the binary's own default (8.8.8.8/8.8.4.4 — public egress a restricted allowlist alone does NOT
-# stop: set DNSGEEO_DEFAULT_DNS too). The CLI/runner itself is not restricted.
+# A request that names NO resolver uses DNSGEEO_DEFAULT_DNS when set, else the `dns=` of the binary's
+# own config file (default_dns), else the binary's built-in 8.8.8.8/8.8.4.4 — public egress a restricted
+# allowlist alone does NOT stop: set DNSGEEO_DEFAULT_DNS too. The server default from EITHER source is
+# validated against the same list, and a request that would use an off-list default is a 500 that names
+# the misconfiguration in the server log (a bare-metal config naming an internal resolver needs that
+# resolver on DNSGEEO_ALLOWED_DNS). The CLI/runner itself is not restricted.
 _DEFAULT_ALLOWED_DNS = ("8.8.8.8:53", "8.8.4.4:53", "9.9.9.9:53",
                         "https://dns.google/dns-query", "https://dns.quad9.net/dns-query")
 
@@ -86,9 +89,12 @@ def normalize_dns(dns: Optional[str]) -> Optional[str]:
 
 
 def _config_paths() -> list:
-    """The binary's own config files, in its order (cmd/dnsgeeo/config_loader.go defaultConfigPaths)."""
-    home = os.environ.get("HOME") or os.path.expanduser("~")
-    return [os.path.join(home, ".config", "dnsgeeo", "dnsgeeo.conf"), "/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"]
+    """The binary's own config files, in its order (cmd/dnsgeeo/config_loader.go defaultConfigPaths):
+    the per-user file only when HOME is set, as Go's os.UserHomeDir() reads it — no passwd fallback,
+    or a supervisor that exports no HOME would make the guards read a file the binary never reads."""
+    home = os.environ.get("HOME", "")
+    paths = ["/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"]
+    return ([os.path.join(home, ".config", "dnsgeeo", "dnsgeeo.conf")] if home else []) + paths
 
 
 def _binary_config(key: str) -> Optional[str]:
@@ -102,6 +108,7 @@ def _binary_config(key: str) -> Optional[str]:
                 lines = fh.read().splitlines()
         except OSError:
             continue
+        found = None
         for line in lines:   # the first file that exists is the ONLY one read, as the binary does
             line = line.strip()
             if not line or line[0] in "#;" or "=" not in line:
@@ -111,8 +118,8 @@ def _binary_config(key: str) -> Optional[str]:
                 v = value.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                     v = v[1:-1]
-                return v.strip()
-        return None
+                found = v.strip()   # LAST occurrence wins, as parseConfig's map assignment does (an appended override line)
+        return found
     return None
 
 

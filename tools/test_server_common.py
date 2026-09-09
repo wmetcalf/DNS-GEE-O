@@ -423,6 +423,29 @@ class Round36Tests(unittest.TestCase):
                 os.remove(conf)
                 self.assertIsNone(server_common.default_dns())
 
+    def test_config_file_last_key_wins_and_home_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf")
+            open(conf, "w").write("dns=8.8.8.8:53,8.8.4.4:53\ncheck-malicious=true\ndns=127.0.0.53:53\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                self.assertEqual(server_common._binary_config("dns"), "127.0.0.53:53")   # parseConfig's map: last wins
+        with patch.dict(os.environ, {"HOME": "/h"}):
+            self.assertEqual(server_common._config_paths()[0], "/h/.config/dnsgeeo/dnsgeeo.conf")
+        env = dict(os.environ); env.pop("HOME", None)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(server_common._config_paths(), ["/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"])   # os.UserHomeDir() errors without HOME
+
+    def test_mcp_misconfigured_default_hides_the_resolver(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "9.9.9.9:53", "DNSGEEO_DEFAULT_DNS": "10.99.0.53:53"}):
+            with self.assertRaises(ValueError) as cm:
+                fn(domains=["example.com"])
+        self.assertEqual(str(cm.exception), "server misconfigured: the default resolver is not usable (see the server log)")
+
     def test_trailing_comma_in_dns_list_is_accepted(self):
         with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "8.8.8.8:53"}):
             server_common.check_dns_allowed("8.8.8.8:53,")
