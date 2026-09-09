@@ -145,6 +145,14 @@ def iter_psl_private_entries(psl_path):
                 yield suffix, current_owner
 
 
+SIGNAL_LIVE_KEYS = (
+    "signals:free_subdomain_hosts", "signals:suspicious_tlds", "signals:free_file_hosts",
+    "signals:free_email_providers", "signals:disposable_email_providers", "signals:parked_nameservers",
+    "signals:url_shorteners", "signals:tranco", "signals:lolfsaas", "signals:psl_private",
+    "signals:ddns_suffixes", "signals:ddns_domains", "signals:nrd", "signals:afraid_public_reg",
+)
+
+
 def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
     """Download signal lists and load into Redis."""
     sublime_dir = os.path.join(data_dir, "sublime")
@@ -259,9 +267,9 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
                     line = line.strip().lower()
                     if line and not line.startswith("#"):
                         shortener_entries.add(line)
+    staging = "signals:url_shorteners" + S
+    pipe.delete(staging)   # unconditional like every other source: a crashed run's staging key must never linger
     if shortener_entries:
-        staging = "signals:url_shorteners" + S
-        pipe.delete(staging)
         pipe.sadd(staging, *shortener_entries)
         rename_pairs.append((staging, "signals:url_shorteners"))
 
@@ -382,8 +390,9 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
         # other renames had already landed — a partial swap with the previous value kept for
         # that one key, forever, behind a generic "pipeline failed"
         staged = [(sk, lk) for sk, lk in rename_pairs if r.exists(sk)]
-        for sk, lk in rename_pairs:
-            if (sk, lk) not in staged:
+        swapped = {lk for _, lk in staged}
+        for lk in SIGNAL_LIVE_KEYS:   # EVERY source, not only those that reached rename_pairs
+            if lk not in swapped:
                 log(f"warning: {lk} produced no rows this refresh; keeping the previous data for it")
         rename_pipe = r.pipeline(transaction=True)
         for staging_key, live_key in staged:

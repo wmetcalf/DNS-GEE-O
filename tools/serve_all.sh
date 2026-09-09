@@ -86,6 +86,7 @@ STOPPING=""
 # tree kill, which would shoot the binaries first and turn every in-flight resolve into a 500),
 # the helpers get the tree kill, and the bounded drain below ends whatever is left.
 on_signal() {
+  [ -n "$STOPPING" ] && return 0   # a second INT/TERM must not re-enter: it would reset the wait list and exit mid-cleanup
   STOPPING=1
   if [ -n "$API_PID" ]; then
     kill "$API_PID" 2>/dev/null || true
@@ -95,7 +96,7 @@ on_signal() {
     # a stop during the startup work: the killed refresh child removes its temporaries in its
     # SIGTERM handler, but only if PID 1 is still here when it runs — give the tree a bounded
     # moment to exit instead of leaving the container's teardown to SIGKILL it mid-cleanup
-    KILLED=""; cleanup
+    cleanup
     i=0
     while [ "$i" -lt 30 ]; do   # wait (bounded) for every pid the tree walk signalled — the top subshell dies at once and orphans the rest
       alive=""; for p in $KILLED; do kill -0 "$p" 2>/dev/null && alive=1; done
@@ -373,6 +374,14 @@ API_RC=$?
 set -e
 cleanup
 if [ -n "$STOPPING" ]; then
+  # the queued background startup work (a replica that bound early) was tree-killed in
+  # on_signal: give its refresh child the same bounded moment to remove its temporaries
+  i=0
+  while [ "$i" -lt 30 ]; do
+    alive=""; for p in $KILLED; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ -n "$alive" ] || break
+    sleep 0.1; i=$((i + 1))
+  done
   exit 0
 fi
 echo "error: REST API exited with status $API_RC" >&2
