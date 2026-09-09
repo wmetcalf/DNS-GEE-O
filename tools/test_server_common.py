@@ -660,7 +660,7 @@ class Round36Tests(unittest.TestCase):
             # applyConfigValues' refusals: a boolean spelt yes/on, a non-integer / non-ASCII / out-of-range number, a negative
             # db-update-hours, a line AT bufio's 64 KiB token (65536 bytes, '\r' included) — on the LAST occurrence of a key only
             os.environ.pop("DNSGEEO_DOH", None); os.environ.pop("DNSGEEO_SIGNALS", None)
-            for text in ("dns=8.8.8.8:53\nwhois=yes\n", "check-malicious=on\n", "whois-workers=eight\n", "db-update-hours=x\n", "db-update-hours=-1\n",
+            for text in ("dns=8.8.8.8:53\nwhois=yes\n", "check-malicious=on\n", "whois-workers=eight\n", "db-update-hours=x\n",
                          "parallel=\u0663\n", "parallel=9999999999999999999999\n", "doh=true\ndoh=yes\n", "dns=" + "a" * 65532 + "\n", "dns=" + "a" * 65531 + "\r\n",
                          "timeout-ms=\" 5 \"\n", "doh=\"true \"\n", "parallel=' 4'\n"):   # the loader keeps the whitespace INSIDE the quotes; strconv refuses it
                 open(conf, "w", newline="").write(text)
@@ -699,25 +699,45 @@ class Round36Tests(unittest.TestCase):
                             self.assertIn("config file is invalid", str(cm.exception)); rd.assert_called_once()
                     except ImportError:
                         pass
-            open(conf, "w").write("db-update-hours=-1\n")   # main.go refuses this AFTER the --psl-private-list early return: the PSL command line never meets it
+            open(conf, "w").write("db-update-hours=-1\n")   # the server owns the key (--db-update-hours 0 on every resolve; the PSL list never meets main.go's rule): never parsed
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 self.assertEqual(c.get("/psl-private-list").status_code, 200); rb.assert_called_once()
-                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)   # the server owns the key now (--db-update-hours 0 on every resolve): the line is never parsed
-                with self.assertRaises(server_common.BinaryConfigError):
-                    server_common.check_binary_config()   # a command line naming no flag would reach main.go's refusal
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
             # keys the SERVER owns on every command line: output= sent the JSON to a file (stdout empty -> a permanent 500) and
             # db-update-hours= ran the binary's GeoLite2 auto-update inside a request (exit 1 without a MaxMind key)
-            open(conf, "w").write(f"output={d}/out.json\ndb-update-hours=24\ncity-db={conf}\n")
+            open(conf, "w").write(f"output={d}/out.json\ndb-update-hours=24\n")
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
                 a = rb.call_args.args[0]; self.assertIn("--output=", a); self.assertEqual(a[a.index("--db-update-hours") + 1], "0")
                 self.assertEqual(c.get("/psl-private-list").status_code, 200); self.assertIn("--output=", rb.call_args.args[0])
             # a database the file names must exist: main.go opens it for a resolve ("DB error", exit 1) but never for the PSL list
-            open(conf, "w").write("city-db=/nonexistent/GeoLite2-City.mmdb\n")
+            # every database the binary will open must be one it can: geoip2.Open wants a readable MMDB (the MaxMind marker in
+            # the last 128 KiB), LoadLOLFSaaSDB a readable JSON LIST (a missing one is fine) — from the file, from the
+            # GEOLITE2_*/DNSGEEO_LOLFSAAS_DB defaults main.go reads, or the server's own DNSGEEO_* path once it is a flag
+            mmdb = os.path.join(d, "ok.mmdb"); open(mmdb, "wb").write(b"\0" * 4096 + b"\xab\xcd\xefMaxMind.com" + b"{}")
+            notdb = os.path.join(d, "not.mmdb"); open(notdb, "wb").write(b"\0" * 4096)
+            unreadable = os.path.join(d, "secret.mmdb"); open(unreadable, "wb").write(b"\xab\xcd\xefMaxMind.com"); os.chmod(unreadable, 0)
+            lst = os.path.join(d, "l.json"); open(lst, "w").write("[]"); obj = os.path.join(d, "o.json"); open(obj, "w").write("{}"); bad = os.path.join(d, "b.json"); open(bad, "w").write("nope")
+            cases = [("city-db=/nonexistent/GeoLite2-City.mmdb\n", 500), (f"asn-db={notdb}\n", 500), (f"city-db={d}\n", 500), (f"city-db={mmdb}\n", 200),
+                     (f"lolfsaas-db={obj}\n", 500), (f"lolfsaas-db={bad}\n", 500), (f"lolfsaas-db={d}\n", 500), (f"lolfsaas-db={lst}\n", 200), ("lolfsaas-db=/nonexistent/data.json\n", 200)]
+            if os.geteuid() != 0:
+                cases.append((f"city-db={unreadable}\n", 500))
+            for text, want in cases:
+                open(conf, "w").write(text)
+                with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
+                    self.assertEqual(r.status_code, want, (text, r.text))
+                    if want == 500:
+                        self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                    self.assertEqual(c.get("/psl-private-list").status_code, 200, text)   # the PSL list opens none of them
+            open(conf, "w").write("dns=8.8.8.8:53\n")
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
-                r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
-                self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
-                self.assertEqual(c.get("/psl-private-list").status_code, 200); rb.assert_called_once()
+                with patch.dict(os.environ, {"GEOLITE2_CITY_DB": notdb}):   # no config line at all: the flag default main.go reads from the environment
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500); rb.assert_not_called()
+                with patch.dict(os.environ, {"DNSGEEO_CITY_DB": notdb}):   # the server's own path becomes the flag: judged too, by name
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500); rb.assert_not_called()
+                with patch.dict(os.environ, {"DNSGEEO_CITY_DB": d}):   # a directory is dropped like a missing file (optional enrichment), never passed as a flag
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200); self.assertNotIn("--city-db", rb.call_args.args[0])
             open(conf, "w").write("pretty=yes\n")   # the PSL surfaces judge THEIR command line: --pretty is never passed by the REST route
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()

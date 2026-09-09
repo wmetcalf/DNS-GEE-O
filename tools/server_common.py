@@ -203,13 +203,6 @@ def _binary_config(key: str, flagged: Optional[FrozenSet[str]] = None) -> Option
             if ck in _CONFIG_INT_KEYS:
                 if not re.fullmatch(r"[+-]?[0-9]+", v) or not (-(1 << 63) <= int(v) < (1 << 63)):   # strconv.Atoi: ASCII digits, int64 range
                     raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a whole number; the binary refuses to start on it")
-            if ck in ("city-db", "asn-db") and v and "psl-private-list" not in flagged and not os.path.isfile(v):
-                # main.go opens both databases for a resolve (never for --psl-private-list): "DB error: open <path>" -> exit 1.
-                # install.sh writes city-db= whether or not it downloaded the .mmdb (that needs MAXMIND_LICENSE_KEY)
-                raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck}={v} is not a file; the binary exits on it (DB error)")
-            if ck in _CONFIG_INT_KEYS:
-                if ck == "db-update-hours" and int(v) < 0 and "psl-private-list" not in (flagged or ()):   # main.go: "--db-update-hours cannot be negative" -> exit 2 — a rule AFTER the --psl-private-list early return, so that command line never meets it
-                    raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} cannot be negative; the binary refuses to start on it")
         return last.get(key, (None, None))[1]
     return None
 
@@ -219,8 +212,55 @@ def check_binary_config(flagged: FrozenSet[str] = frozenset()) -> None:
     walks the whole file (the loader's refusals, and applyConfigValues' type refusals for every key not in
     ``flagged``) whatever key is asked, so one read is the check. Called at the top of both surfaces with
     flagged_keys(<this request's command line>) — the guards read the file only incidentally (a request
-    naming dns AND doh consulted it nowhere and got the generic 500 from a doomed binary)."""
+    naming dns AND doh consulted it nowhere and got the generic 500 from a doomed binary). Then the three
+    databases a resolve opens (never the PSL list): whichever value the binary will use — the server's own
+    (passed as a flag), else the file's, else the GEOLITE2_*/DNSGEEO_LOLFSAAS_DB defaults main.go reads."""
     _binary_config("dns", flagged=flagged)
+    if "psl-private-list" in flagged:
+        return
+    for key, env, kind, own in (("city-db", "GEOLITE2_CITY_DB", "mmdb", _default_city_db),
+                                ("asn-db", "GEOLITE2_ASN_DB", "mmdb", _default_asn_db),
+                                ("lolfsaas-db", "DNSGEEO_LOLFSAAS_DB", "json", _default_lolfsaas_db)):
+        if key in flagged:
+            v, src = _existing_path(own()), f"the server's {key} (DNSGEEO_{key.upper().replace('-', '_')})"
+        else:
+            v, src = _binary_config(key, flagged=flagged), f"the binary's config file ({key}=)"
+            if v is None:
+                v, src = os.environ.get(env, ""), env   # main.go:46-48: the flag DEFAULTS, read by the binary alone
+        if v:
+            _check_db(kind, v, src)
+
+
+_MMDB_MARKER = b"\xab\xcd\xefMaxMind.com"   # the metadata marker every MMDB carries in its last 128 KiB (what the reader searches for)
+_JSON_LIST_OK: Dict[str, tuple] = {}   # path -> (mtime_ns, size): a LOLFSaaS file that parsed as a list, so it is not re-parsed per request
+
+
+def _check_db(kind: str, path: str, src: str) -> None:
+    """Refuse a database the binary exits on: main.go opens the two MMDBs (geoip2.Open: missing, unreadable or
+    not an MMDB -> "DB error", exit 1) and LoadLOLFSaaSDB reads the JSON into a LIST (a missing file is nil, fine;
+    unreadable, a directory, or anything but a JSON array -> exit 1). The server's own missing databases are
+    dropped before they become flags (_existing_path), so a path reaching here is meant to be used."""
+    if kind == "json" and not os.path.exists(path):
+        return   # os.IsNotExist -> nil, nil: the binary runs without the list
+    if not os.path.isfile(path):
+        raise BinaryConfigError(f"{src}={path} is not a file; the binary exits on it")
+    try:
+        if kind == "mmdb":
+            with open(path, "rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 128 * 1024))
+                if _MMDB_MARKER not in fh.read():
+                    raise BinaryConfigError(f"{src}={path} is not an MMDB database (no MaxMind metadata marker); the binary exits on it (DB error)")
+        else:
+            st = os.stat(path)
+            if _JSON_LIST_OK.get(path) != (st.st_mtime_ns, st.st_size):
+                with open(path, "rb") as fh:
+                    if not isinstance(json.loads(fh.read()), list):
+                        raise BinaryConfigError(f"{src}={path} is not a JSON list; the binary exits on it (LOLFSaaS DB error)")
+                _JSON_LIST_OK[path] = (st.st_mtime_ns, st.st_size)
+    except OSError as exc:
+        raise BinaryConfigError(f"{src}={path} cannot be read ({exc.strerror}); the binary exits on it") from exc
+    except ValueError as exc:   # json: not JSON at all
+        raise BinaryConfigError(f"{src}={path} is not JSON ({exc}); the binary exits on it (LOLFSaaS DB error)") from exc
 
 
 def _binary_config_doh() -> Optional[bool]:
@@ -292,9 +332,11 @@ def _default_lolfsaas_db() -> str:
 
 
 def _existing_path(path: Optional[str]) -> str:
+    """The server's own database path, or "" when nothing usable is there (geo enrichment is optional): a
+    directory is dropped like a missing file — passed as a flag it exited the binary on every request."""
     if not path:
         return ""
-    return path if os.path.exists(path) else ""
+    return path if os.path.isfile(path) else ""
 
 
 def _default_dnsgeeo_bin() -> str:
