@@ -65,7 +65,9 @@ kill_tree() {  # $1 pid
     done
   fi
   kill "$1" 2>/dev/null || true
+  KILLED="$KILLED $1"   # every pid this walk signalled, for a bounded wait on the stop path
 }
+KILLED=""
 cleanup() {
   [ -n "$CLEANED" ] && return 0
   CLEANED=1
@@ -90,7 +92,17 @@ on_signal() {
     [ -n "$MCP_PID" ] && kill "$MCP_PID" 2>/dev/null || true   # plain TERM like the API: it drains its own children; cleanup tree-kills what remains
     for p in "$REFRESH_PID" "$INIT_PID" "$INIT_BG_PID" "${PROBE_PID:-}"; do kill_tree "$p"; done
   else
-    cleanup; exit 0
+    # a stop during the startup work: the killed refresh child removes its temporaries in its
+    # SIGTERM handler, but only if PID 1 is still here when it runs — give the tree a bounded
+    # moment to exit instead of leaving the container's teardown to SIGKILL it mid-cleanup
+    KILLED=""; cleanup
+    i=0
+    while [ "$i" -lt 30 ]; do   # wait (bounded) for every pid the tree walk signalled — the top subshell dies at once and orphans the rest
+      alive=""; for p in $KILLED; do kill -0 "$p" 2>/dev/null && alive=1; done
+      [ -n "$alive" ] || break
+      sleep 0.1; i=$((i + 1))
+    done
+    exit 0
   fi
 }
 trap on_signal INT TERM

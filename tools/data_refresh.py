@@ -377,8 +377,16 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
     try:
         pipe.execute()
         # Atomic swap: RENAME staging keys to live keys in a transaction
+        # only swap what was actually STAGED: a source that yielded no rows never created its
+        # staging key, and a RENAME of a missing key inside the MULTI/EXEC would fail AFTER the
+        # other renames had already landed — a partial swap with the previous value kept for
+        # that one key, forever, behind a generic "pipeline failed"
+        staged = [(sk, lk) for sk, lk in rename_pairs if r.exists(sk)]
+        for sk, lk in rename_pairs:
+            if (sk, lk) not in staged:
+                log(f"warning: {lk} produced no rows this refresh; keeping the previous data for it")
         rename_pipe = r.pipeline(transaction=True)
-        for staging_key, live_key in rename_pairs:
+        for staging_key, live_key in staged:
             rename_pipe.rename(staging_key, live_key)
         rename_pipe.execute()
         # Update timestamp after successful swap
