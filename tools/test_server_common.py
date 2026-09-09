@@ -10,15 +10,19 @@ def setUpModule():
     # HERMETIC: the host's own dnsgeeo.conf (HOME, /usr/local/etc, /etc) must not decide a test — a bare-metal
     # install naming an internal resolver turned four unrelated tests red. Tests that need a config file
     # patch _config_paths themselves (patch.object wins over this).
-    global _NO_HOST_CONFIG, _REAL_CONFIG_PATHS
+    global _NO_HOST_CONFIG, _NO_HOST_ENV, _REAL_CONFIG_PATHS
     from unittest.mock import patch as _patch
     _REAL_CONFIG_PATHS = server_common._config_paths   # for the one test that checks the HOME rule itself
     _NO_HOST_CONFIG = _patch("tools.server_common._config_paths", lambda: [])
     _NO_HOST_CONFIG.start()
+    # ... nor the host's DNSGEEO_* environment (an allowlist, an afraid-list path): tests that need one set it themselves
+    _NO_HOST_ENV = _patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("DNSGEEO_")}, clear=True)
+    _NO_HOST_ENV.start()
 
 
 def tearDownModule():
     _NO_HOST_CONFIG.stop()
+    _NO_HOST_ENV.stop()
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -496,6 +500,26 @@ class Round36Tests(unittest.TestCase):
             server_common.check_dns_allowed("8.8.8.8:53, ")
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
+
+    def test_domains_are_validated_as_the_binary_splits_them(self):
+        nd = server_common.normalize_domains
+        self.assertEqual(nd(["a.com,b.com", " c.com "]), ["a.com", "b.com", "c.com"])
+        for empty in ([","], [",,"], [" , "], ["", ","]):
+            with self.assertRaises(server_common.EmptyBatch):
+                nd(empty)
+        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"]):   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
+            with self.assertRaises(server_common.BadDomain):
+                nd(bad)
+        with self.assertRaises(ValueError):   # 5000 NAMES, not 5000 entries: one entry of 6000 names is over
+            server_common.check_batch(nd([",".join(f"d{i}.com" for i in range(6000))]))
+        c = self._client()
+        with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+            self.assertEqual(c.post("/resolve", json={"domains": [","]}).status_code, 400)
+            self.assertEqual(c.post("/resolve", json={"domains": ["-evil.com"]}).status_code, 400)
+            self.assertEqual(c.post("/resolve", json={"domains": ["a\x00.com"]}).status_code, 400)
+            rb.assert_not_called()
+            self.assertEqual(c.post("/resolve", json={"domains": ["a.com, b.com"]}).status_code, 200)
+            args = rb.call_args.args[0]; self.assertEqual(args[args.index("--list") + 1], "a.com,b.com")
 
     def test_blank_domains_are_the_callers_error(self):
         for bad in ([""], ["  "], ["", ""]):

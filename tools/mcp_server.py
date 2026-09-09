@@ -5,10 +5,10 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns,
+    from tools.server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                      run_dnsgeeo, run_dnsgeeo_psl_private_list)
 except ImportError:
-    from server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns,
+    from server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                run_dnsgeeo, run_dnsgeeo_psl_private_list)
 
 
@@ -93,6 +93,7 @@ def dnsgeeo_resolve(
                 check_doh_compatible(effective_dns(None), doh)
             except ValueError:
                 raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
+    domains = normalize_domains(domains)   # the names as the binary splits them: validated one by one, the caller's error by name
     check_batch(domains)
     try:
         results = run_dnsgeeo(

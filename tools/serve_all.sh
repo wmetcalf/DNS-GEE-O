@@ -333,7 +333,7 @@ sys.exit(0 if loaded else 1)" 2>/dev/null; }
         [ -n "$said" ] || { echo "waiting for the first signal load (redis holds no signal sets yet; up to ${LOCK_WAIT}s) before binding the API" >&2; said=1; }
         kill -0 "$INIT_BG_PID" 2>/dev/null || break   # the queued work ended (or was killed): nothing more will load it now
         [ "$waited" -lt "$LOCK_WAIT" ] || { echo "warning: no signal load after ${LOCK_WAIT}s; binding the API with empty signal sets" >&2; break; }
-        sleep 5; waited=$((waited + 5))
+        sleep 5 & wait $! || true; waited=$((waited + 5))   # BACKGROUND: a foreground sleep defers the TERM trap (a stop during this wait took 5 s to land)
       done
     fi
   fi

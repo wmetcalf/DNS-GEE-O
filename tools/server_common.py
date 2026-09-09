@@ -77,6 +77,35 @@ class EmptyBatch(ValueError):
     """The list carries no name at all: the caller's error (400 on REST), never the binary's."""
 
 
+class BadDomain(ValueError):
+    """An entry that is not a domain name: the caller's error (400 on REST), never the binary's."""
+
+
+_DOMAIN_RE = re.compile(r"[^\s\x00-\x1f/]+")   # argv-safe shape only (no NUL/control/space/slash; a leading '-' is refused below); IDN U-labels pass; the size bounds are check_batch's, the WHOIS helper answers a non-hostname by name
+
+
+def normalize_domains(domains) -> list:
+    """The names AS THE BINARY WILL READ THEM: the list becomes one comma-joined --list argument that the
+    binary splits on commas, trims and drops blanks — so validate the split names, not the entries.
+    `[","]` and `[" , "]` are empty (EmptyBatch); one entry holding 12,000 comma-separated names is 12,000
+    names against MAX_DOMAINS; a name that is not a hostname (a leading '-' aborts the WHOIS helper's
+    argparse for the whole batch, a NUL byte makes Popen refuse the argv, '*', '/', spaces) is BadDomain."""
+    if not domains:
+        raise EmptyBatch("domains list is empty")
+    names = []
+    for entry in domains:
+        for token in str(entry).split(","):
+            t = token.strip()
+            if not t:
+                continue
+            if not _DOMAIN_RE.fullmatch(t) or t.startswith("-"):
+                raise BadDomain(f"not a domain name: {t[:80]!r}")
+            names.append(t)
+    if not names:
+        raise EmptyBatch("domains list has no names: every entry is blank")
+    return names
+
+
 def check_batch(domains) -> None:
     """Raise ValueError when the domains list could not become one argv element — or EmptyBatch when it
     carries no name: empty, or every entry blank (the binary trims and drops blank tokens, then exits 2
