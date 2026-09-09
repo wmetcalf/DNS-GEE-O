@@ -620,7 +620,7 @@ class Round36Tests(unittest.TestCase):
                     server_common.default_dns()
                 with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                     r = c.post("/resolve", json={"domains": ["example.com"]}); rb.assert_not_called()
-                    self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); self.assertNotIn(d, r.text)
+                    self.assertEqual(r.status_code, 500); self.assertIn("configuration is invalid", r.json()["detail"]); self.assertNotIn(d, r.text)
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500)   # a caller-named dns still consults the file (doh): the server's fault, not a 400
         try:
             from tools import mcp_server
@@ -632,7 +632,7 @@ class Round36Tests(unittest.TestCase):
             with patch.object(server_common, "_config_paths", lambda: [conf]):
                 with self.assertRaises(ValueError) as cm:
                     fn(domains=["example.com"])
-                self.assertIn("config file is invalid", str(cm.exception)); self.assertNotIn(d, str(cm.exception))
+                self.assertIn("configuration is invalid", str(cm.exception)); self.assertNotIn(d, str(cm.exception))
 
     def test_a_config_file_the_binary_refuses_is_a_500_on_every_request_shape(self):
         c = self._client()
@@ -647,14 +647,14 @@ class Round36Tests(unittest.TestCase):
                 with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                     # a request naming BOTH dns and doh, with env defaults set: no guard reads the file — the explicit check does
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", "doh": True})
-                    self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                    self.assertEqual(r.status_code, 500); self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_not_called()
                 try:
                     from tools import mcp_server
                     fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
                     with patch("tools.mcp_server.run_dnsgeeo", return_value=[]) as rd:   # the same request shape on MCP: the explicit check, not a doomed spawn
                         with self.assertRaises(ValueError) as cm:
                             fn(domains=["example.com"], dns="8.8.8.8:53", doh=True)
-                        self.assertIn("config file is invalid", str(cm.exception)); rd.assert_not_called()
+                        self.assertIn("configuration is invalid", str(cm.exception)); rd.assert_not_called()
                 except ImportError:
                     pass
             # applyConfigValues' refusals: a boolean spelt yes/on, a non-integer / non-ASCII / out-of-range number, a negative
@@ -688,7 +688,7 @@ class Round36Tests(unittest.TestCase):
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", **ok})
                     self.assertEqual(r.status_code, 200, (text, r.text)); rb.assert_called_once()
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", **bad})
-                    self.assertEqual(r.status_code, 500, (text, r.text)); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_called_once()
+                    self.assertEqual(r.status_code, 500, (text, r.text)); self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_called_once()
                     try:
                         from tools import mcp_server
                         fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
@@ -696,7 +696,7 @@ class Round36Tests(unittest.TestCase):
                             fn(domains=["example.com"], dns="8.8.8.8:53", **ok); rd.assert_called_once()
                             with self.assertRaises(ValueError) as cm:
                                 fn(domains=["example.com"], dns="8.8.8.8:53", **bad)
-                            self.assertIn("config file is invalid", str(cm.exception)); rd.assert_called_once()
+                            self.assertIn("configuration is invalid", str(cm.exception)); rd.assert_called_once()
                     except ImportError:
                         pass
             open(conf, "w").write("db-update-hours=-1\n")   # the server owns the key (--db-update-hours 0 on every resolve; the PSL list never meets main.go's rule): never parsed
@@ -718,8 +718,12 @@ class Round36Tests(unittest.TestCase):
             notdb = os.path.join(d, "not.mmdb"); open(notdb, "wb").write(b"\0" * 4096)
             unreadable = os.path.join(d, "secret.mmdb"); open(unreadable, "wb").write(b"\xab\xcd\xefMaxMind.com"); os.chmod(unreadable, 0)
             lst = os.path.join(d, "l.json"); open(lst, "w").write("[]"); obj = os.path.join(d, "o.json"); open(obj, "w").write("{}"); bad = os.path.join(d, "b.json"); open(bad, "w").write("nope")
-            cases = [("city-db=/nonexistent/GeoLite2-City.mmdb\n", 500), (f"asn-db={notdb}\n", 500), (f"city-db={d}\n", 500), (f"city-db={mmdb}\n", 200),
-                     (f"lolfsaas-db={obj}\n", 500), (f"lolfsaas-db={bad}\n", 500), (f"lolfsaas-db={d}\n", 500), (f"lolfsaas-db={lst}\n", 200), ("lolfsaas-db=/nonexistent/data.json\n", 200)]
+            nums = os.path.join(d, "n.json"); open(nums, "w").write("[1, 2]")   # a list, but json.Unmarshal into []lolfsaasEntry wants objects
+            typed = os.path.join(d, "t.json"); open(typed, "w").write('[{"name": 1}]'); abuse = os.path.join(d, "a.json"); open(abuse, "w").write('[{"name": "x", "abuse": {"c2": "high"}}]'); good = os.path.join(d, "g.json"); open(good, "w").write('[{"name": "x", "category": "c", "domains": ["a.com"], "abuse": {}, "extra": 1}, {"name": null}]')
+            padded = os.path.join(d, "padded.mmdb"); open(padded, "wb").write(b"\xab\xcd\xefMaxMind.com" + b"\0" * (200 * 1024))   # the reader searches the WHOLE file (LastIndex), not a tail window
+            cases = [("city-db=/nonexistent/GeoLite2-City.mmdb\n", 500), (f"asn-db={notdb}\n", 500), (f"city-db={d}\n", 500), (f"city-db={mmdb}\n", 200), (f"asn-db={padded}\n", 200),
+                     (f"lolfsaas-db={obj}\n", 500), (f"lolfsaas-db={bad}\n", 500), (f"lolfsaas-db={d}\n", 500), (f"lolfsaas-db={lst}\n", 200), ("lolfsaas-db=/nonexistent/data.json\n", 200),
+                     (f"lolfsaas-db={nums}\n", 500), (f"lolfsaas-db={typed}\n", 500), (f"lolfsaas-db={abuse}\n", 500), (f"lolfsaas-db={good}\n", 200)]
             if os.geteuid() != 0:
                 cases.append((f"city-db={unreadable}\n", 500))
             for text, want in cases:
@@ -728,7 +732,7 @@ class Round36Tests(unittest.TestCase):
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
                     self.assertEqual(r.status_code, want, (text, r.text))
                     if want == 500:
-                        self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                        self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_not_called()
                     self.assertEqual(c.get("/psl-private-list").status_code, 200, text)   # the PSL list opens none of them
             open(conf, "w").write("dns=8.8.8.8:53\n")
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
@@ -740,7 +744,7 @@ class Round36Tests(unittest.TestCase):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200); self.assertNotIn("--city-db", rb.call_args.args[0])
             open(conf, "w").write("pretty=yes\n")   # the PSL surfaces judge THEIR command line: --pretty is never passed by the REST route
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
-                r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("configuration is invalid", r.json()["detail"]); rb.assert_not_called()
                 server_common.check_binary_config(server_common.flagged_keys(server_common.psl_args(pretty=True)))
 
     def test_script_mode_import_lists_match_package_mode(self):
@@ -751,6 +755,17 @@ class Round36Tests(unittest.TestCase):
             tree = ast.parse(pathlib.Path(__file__).with_name(f).read_text())
             lists = {n.module: sorted(a.name for a in n.names) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("tools.server_common", "server_common")}
             self.assertEqual(lists.get("tools.server_common"), lists.get("server_common"), f)
+
+    def test_healthcheck_uses_the_supervisors_interpreter(self):
+        # both composes route liveness through healthcheck.sh: a hardcoded `python` was exit 127 (unhealthy forever) on a
+        # python3-only PATH while serve_all.sh ran fine on python3. Run it under a PATH that offers only a stub python3
+        with tempfile.TemporaryDirectory() as d:
+            stub = os.path.join(d, "python3"); open(stub, "w").write("#!/bin/sh\nprintf 'ARGV:%s\\n' \"$*\" > \"$STUB_OUT\"\n"); os.chmod(stub, 0o755)
+            out = os.path.join(d, "out"); env = {"PATH": d + ":/usr/bin:/bin", "STUB_OUT": out, "DNSGEEO_API_PORT": "18080"}
+            r = subprocess.run(["sh", os.path.join(os.path.dirname(__file__), "healthcheck.sh")], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("/health", open(out).read())   # the stub interpreter was the one invoked, with the probe
+            self.assertEqual(subprocess.run(["sh", "-n", os.path.join(os.path.dirname(__file__), "healthcheck.sh")]).returncode, 0)
 
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):

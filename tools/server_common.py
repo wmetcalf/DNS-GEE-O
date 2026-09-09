@@ -231,8 +231,32 @@ def check_binary_config(flagged: FrozenSet[str] = frozenset()) -> None:
             _check_db(kind, v, src)
 
 
-_MMDB_MARKER = b"\xab\xcd\xefMaxMind.com"   # the metadata marker every MMDB carries in its last 128 KiB (what the reader searches for)
-_JSON_LIST_OK: Dict[str, tuple] = {}   # path -> (mtime_ns, size): a LOLFSaaS file that parsed as a list, so it is not re-parsed per request
+_MMDB_MARKER = b"\xab\xcd\xefMaxMind.com"   # the metadata marker every MMDB carries; the reader (maxminddb-golang reader.go) takes the LAST one in the whole file
+_DB_OK: Dict[str, tuple] = {}   # path -> (mtime_ns, size): a database that passed, so a 56 MB MMDB or the LOLFSaaS list is not re-read per request
+
+
+def _lolfsaas_shape_ok(entries) -> bool:
+    """What json.Unmarshal into []lolfsaasEntry accepts: a list of objects whose known fields have the struct's
+    types (a null is the zero value; a number in a string field, a string in the domains list, a non-object
+    abuse is an error). Unknown keys are ignored, as Go ignores them."""
+    if not isinstance(entries, list):
+        return False
+    for e in entries:
+        if not isinstance(e, dict):
+            return False
+        for k in ("name", "category"):
+            if e.get(k) is not None and not isinstance(e[k], str):
+                return False
+        if e.get("domains") is not None and not (isinstance(e["domains"], list) and all(isinstance(x, str) for x in e["domains"])):
+            return False
+        if e.get("abuse") is not None:
+            if not isinstance(e["abuse"], dict):
+                return False
+            for k in ("phishing", "c2", "exfil", "payload", "creds"):   # LOLFSaaSAbuse: int fields (a bool, a float or a string is an error to Go)
+                v = e["abuse"].get(k)
+                if v is not None and (not isinstance(v, int) or isinstance(v, bool)):
+                    return False
+    return True
 
 
 def _check_db(kind: str, path: str, src: str) -> None:
@@ -245,18 +269,21 @@ def _check_db(kind: str, path: str, src: str) -> None:
     if not os.path.isfile(path):
         raise BinaryConfigError(f"{src}={path} is not a file; the binary exits on it")
     try:
-        if kind == "mmdb":
-            with open(path, "rb") as fh:
-                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 128 * 1024))
-                if _MMDB_MARKER not in fh.read():
+        st = os.stat(path)
+        if _DB_OK.get(path) == (st.st_mtime_ns, st.st_size):
+            return   # every in-repo rewriter replaces the file (cp, mkstemp+rename): the identity moves with the content
+        with open(path, "rb") as fh:
+            if kind == "mmdb":
+                found = False
+                if st.st_size:
+                    import mmap
+                    with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:   # the WHOLE file, as the reader's LastIndex does: a 128 KiB window refused a padded MMDB the binary ran with
+                        found = mm.rfind(_MMDB_MARKER) != -1
+                if not found:
                     raise BinaryConfigError(f"{src}={path} is not an MMDB database (no MaxMind metadata marker); the binary exits on it (DB error)")
-        else:
-            st = os.stat(path)
-            if _JSON_LIST_OK.get(path) != (st.st_mtime_ns, st.st_size):
-                with open(path, "rb") as fh:
-                    if not isinstance(json.loads(fh.read()), list):
-                        raise BinaryConfigError(f"{src}={path} is not a JSON list; the binary exits on it (LOLFSaaS DB error)")
-                _JSON_LIST_OK[path] = (st.st_mtime_ns, st.st_size)
+            elif not _lolfsaas_shape_ok(json.loads(fh.read())):
+                raise BinaryConfigError(f"{src}={path} is not a JSON list of LOLFSaaS entries (objects with string name/category, a domains list of strings, an abuse object); the binary exits on it (LOLFSaaS DB error)")
+        _DB_OK[path] = (st.st_mtime_ns, st.st_size)
     except OSError as exc:
         raise BinaryConfigError(f"{src}={path} cannot be read ({exc.strerror}); the binary exits on it") from exc
     except ValueError as exc:   # json: not JSON at all

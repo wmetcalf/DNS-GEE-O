@@ -121,13 +121,13 @@ def dnsgeeo_resolve(
         check_doh_compatible(dns, doh)
     except BinaryConfigError as exc:   # the binary's config file is one it refuses: the server's fault, said generically to the caller
         _log.error("%s", exc)
-        raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
+        raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None
     if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under the doh this call runs with
         try:
             check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), doh)
         except BinaryConfigError as exc:
             _log.error("%s", exc)
-            raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
+            raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None
         except ValueError as exc:
             if doh is None:
                 # the detail names the SERVER's own resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays in the log, as /resolve keeps it
@@ -158,7 +158,7 @@ def dnsgeeo_psl_private_list() -> Dict[str, Any]:
         check_binary_config(flagged_keys(psl_args()))   # the same up-front refusal as the resolve tool, for this command line
     except BinaryConfigError as exc:
         _log.error("%s", exc)
-        raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
+        raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None
     try:
         entries = run_dnsgeeo_psl_private_list()
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller

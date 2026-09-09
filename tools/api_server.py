@@ -133,7 +133,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         check_doh_compatible(dns, req.doh)
     except BinaryConfigError as exc:   # the guards read the binary's config file: one it refuses is the SERVER's fault, never the caller's
         _log.error("%s", exc)
-        raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
+        raise HTTPException(status_code=500, detail="server misconfigured: the binary's configuration is invalid (see the server log)") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if dns is None:
@@ -142,7 +142,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
             check_doh_compatible(effective_dns(None), req.doh)   # ... and be usable under the doh THIS request runs with (the caller's, else the server's)
         except BinaryConfigError as exc:
             _log.error("%s", exc)
-            raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
+            raise HTTPException(status_code=500, detail="server misconfigured: the binary's configuration is invalid (see the server log)") from exc
         except ValueError as exc:
             if req.doh is None:   # the server's own setting cannot use the server's own default: a misconfiguration, logged by name
                 _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
@@ -167,7 +167,7 @@ def psl_private_list() -> Dict[str, Any]:
         check_binary_config(flagged_keys(psl_args()))   # the same up-front refusal as /resolve, for this command line
     except BinaryConfigError as exc:
         _log.error("%s", exc)
-        raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
+        raise HTTPException(status_code=500, detail="server misconfigured: the binary's configuration is invalid (see the server log)") from exc
     try:
         entries = run_dnsgeeo_psl_private_list()
     except ResolveTimeout as exc:
