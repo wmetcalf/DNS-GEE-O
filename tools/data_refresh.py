@@ -236,6 +236,8 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
     S = ":staging"  # suffix for staging keys
     pipe = r.pipeline()
     rename_pairs = []  # (staging_key, live_key) to RENAME after pipeline
+    for lk in SIGNAL_LIVE_KEYS:   # a crashed run's staging keys, whether or not this run's source files exist
+        pipe.delete(lk + S)
 
     # Helper to load a text file into a staging Redis set
     def load_set(filepath, live_key):

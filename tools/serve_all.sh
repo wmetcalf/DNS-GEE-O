@@ -68,6 +68,14 @@ kill_tree() {  # $1 pid
   KILLED="$KILLED $1"   # every pid this walk signalled, for a bounded wait on the stop path
 }
 KILLED=""
+wait_signalled() {  # $1 tenths of a second: wait for every pid kill_tree signalled to exit (bounded)
+  i=0
+  while [ "$i" -lt "$1" ]; do
+    alive=""; for p in $KILLED; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ -n "$alive" ] || break
+    sleep 0.1; i=$((i + 1))
+  done
+}
 cleanup() {
   [ -n "$CLEANED" ] && return 0
   CLEANED=1
@@ -97,12 +105,7 @@ on_signal() {
     # SIGTERM handler, but only if PID 1 is still here when it runs — give the tree a bounded
     # moment to exit instead of leaving the container's teardown to SIGKILL it mid-cleanup
     cleanup
-    i=0
-    while [ "$i" -lt 30 ]; do   # wait (bounded) for every pid the tree walk signalled — the top subshell dies at once and orphans the rest
-      alive=""; for p in $KILLED; do kill -0 "$p" 2>/dev/null && alive=1; done
-      [ -n "$alive" ] || break
-      sleep 0.1; i=$((i + 1))
-    done
+    wait_signalled 30
     exit 0
   fi
 }
@@ -192,9 +195,8 @@ record_image_hash() {  # $1 name, $2 sha256 — rewrite the manifest atomically 
 # under the refresh lock (defined below): four replicas start together on one volume
 with_refresh_lock() {  # $1 max wait seconds, then the command
   w="$1"; shift
-  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then flock -w "$w" -E 75 "$REFRESH_LOCK" "$@"; else "$@"; fi
+  if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then flock -w "$w" -E "$LOCK_TIMEOUT_RC" "$REFRESH_LOCK" "$@"; else "$@"; fi
 }
-LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py itself exits with
 # temporaries a SIGKILLed writer left behind (a timeout, an abrupt stop) are random-named and
 # on the persistent volume now; nothing else would ever reclaim them. EVERY writer — the python
 # downloads and the shell copies above — names its temp <file>.<random>.tmp so one sweep covers all
@@ -209,6 +211,7 @@ sweep_stale_temps() { find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2
 # is generous — a full refresh on a slow network is a dozen downloads at their own timeouts —
 # and a replica that still times out serves with what the volume has and says so.
 REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
+LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py itself exits with
 LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
 locked_refresh() {  # runs data_refresh.py under the lock; args pass through
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
@@ -221,50 +224,39 @@ locked_refresh() {  # runs data_refresh.py under the lock; args pass through
     return "$rc"; }
 }
 # STARTUP WORK ON THE SHARED VOLUME — the stale-temp sweep, the image->volume sync and the
-# initial data fetch — all serialised on the refresh lock. When NO other replica holds the lock
-# it runs in the foreground (under `wait`, so a stop still interrupts it) and the API binds once
-# the data is in place. When another replica IS producing the volume's data right now, this
-# replica does not sit unbound behind it for up to an hour (unhealthy to docker, invisible to
-# nginx): the same work is queued in the background, the API binds at once and serves what the
-# volume has, and the queued refresh finds fresh data when its turn comes and skips.
-startup_volume_work() {
-  # the stale-temp sweep and the image->volume sync, serialised across replicas like every other
-  # writer of the volume
+# initial data fetch — done under ONE acquisition of the refresh lock (the refresh runs inside
+# the locked subshell and inherits the lock fd, so no second acquisition can lose a race to a
+# sibling in between). Try the lock WITHOUT waiting: the winner does the work in the foreground
+# and binds the API once the data is in place; a replica that finds the lock held (another
+# replica is producing the volume's data right now) does not sit unbound behind it for up to an
+# hour (unhealthy to docker, invisible to nginx): it binds the API at once, serves what the
+# volume has, and queues the same work in the background with a bounded wait — where it finds
+# fresh data and skips.
+FORCE="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)"
+SKIP="$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)"
+startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); runs under the lock; rc 75 = lock not obtained
   if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
-    # in the BACKGROUND under `wait`: a foreground flock waiting on another replica's refresh
-    # would defer the TERM trap for up to 600 s (a docker stop would be SIGKILLed, exit 137)
-    ( if ! flock -n 9; then echo "waiting for the refresh lock (another replica is refreshing the shared volume)…" >&2; flock -w 600 9 || { echo "warning: refresh lock held for 600s; sweep and image data sync skipped this start" >&2; exit 0; }; fi
-      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; exit 0 ) 9>>"$REFRESH_LOCK" &
-    INIT_PID=$!
-    wait "$INIT_PID" || true
-    INIT_PID=""
+    ( if [ "$1" -gt 0 ]; then
+        if ! flock -n 9; then echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to $1s)…" >&2; fi
+        flock -w "$1" 9 || exit "$LOCK_TIMEOUT_RC"
+      else
+        flock -n 9 || exit "$LOCK_TIMEOUT_RC"
+      fi
+      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
+      if [ "$SKIP" != "1" ]; then DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2; fi
+      exit 0 ) 9>>"$REFRESH_LOCK"
   else
     sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
-  fi
-
-  # Initial data fetch: whatever is MISSING or older than DNSGEEO_DATA_REFRESH_HOURS is fetched;
-  # what the volume already holds fresh is kept — that is what makes the named volume "fetched
-  # once" across restarts (a forced refresh here pulled ~57 MB of lists on every start of every
-  # replica). DNSGEEO_STARTUP_FORCE_REFRESH=1 restores the unconditional re-download.
-  if [ "$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)" != "1" ]; then
-    DNSGEEO_DATA_FORCE_REFRESH="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)" locked_refresh &
-    INIT_PID=$!
-    wait "$INIT_PID" || echo "warning: initial data refresh failed; continuing" >&2
-    INIT_PID=""
+    if [ "$SKIP" != "1" ]; then DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2; fi
   fi
 }
-if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
+startup_volume_work 0 &
+INIT_PID=$!
+rc=0; wait "$INIT_PID" || rc=$?; INIT_PID=""   # (|| : a non-zero status must not trip set -e before the fallback below)
+if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
   echo "another replica holds the refresh lock: binding the API now, startup work queued in the background" >&2
-  # ONE subshell owns the whole pipeline, so $! is the parent of both the work and its log
-  # prefixer and kill_tree from it reaches flock/python ($! of a bare background pipeline would
-  # be the prefixer alone — a sibling, not a parent)
-  ( startup_volume_work 2>&1 | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
+  ( startup_volume_work "$LOCK_WAIT" 2>&1 | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
   INIT_BG_PID=$!
-else
-  startup_volume_work &
-  INIT_PID=$!
-  wait "$INIT_PID" || true
-  INIT_PID=""
 fi
 
 for db in "${DNSGEEO_CITY_DB:-}" "${DNSGEEO_ASN_DB:-}"; do
@@ -288,7 +280,7 @@ if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   (
     while true; do
       sleep "$REFRESH_SECONDS"
-      ( flock -w 600 9 && sweep_stale_temps ) 9>>"$REFRESH_LOCK" 2>/dev/null || true   # reclaim a crashed writer's temp between starts
+      ( flock -w "$LOCK_WAIT" 9 && sweep_stale_temps ) 9>>"$REFRESH_LOCK" 2>/dev/null || true   # reclaim a crashed writer's temp between starts
       locked_refresh 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
     done
   ) &
@@ -352,11 +344,12 @@ if [ -n "$STOPPING" ]; then
   # DNSGEEO_RESOLVE_TIMEOUT_S); docker's stop timeout is 10 s by default and expiring it is a
   # SIGKILL of this whole container, exit 137. Give the drain a bounded grace, then end it
   # ourselves so the stop is still the clean 0 it is documented to be.
-  # 6 s by default: the drain loop PLUS the post-kill second, the wait and the teardown must all
-  # fit inside docker's own 10 s stop timeout, which is what a plain `docker run` gets (measured:
-  # an 8 s loop landed at 9.2-10.0 s end to end — no margin). The composes set stop_grace_period
-  # 30s AND DNSGEEO_STOP_GRACE_S=20 together; raise both, never one, when running the image elsewhere.
-  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-6}" 6 DNSGEEO_STOP_GRACE_S)"
+  # 4 s by default: the drain loop (4) PLUS the post-kill second (1) PLUS the bounded wait for
+  # the signalled helpers (2) PLUS the teardown must all fit inside docker's own 10 s stop
+  # timeout, which is what a plain `docker run` gets (measured: a 6 s loop with a 3 s helper wait
+  # landed at 10.3 s — SIGKILL). The composes set stop_grace_period 30s AND DNSGEEO_STOP_GRACE_S=20
+  # together; raise both, never one, when running the image elsewhere.
+  STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-4}" 4 DNSGEEO_STOP_GRACE_S)"
   i=0
   while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
   if kill -0 "$API_PID" 2>/dev/null; then
@@ -376,12 +369,7 @@ cleanup
 if [ -n "$STOPPING" ]; then
   # the queued background startup work (a replica that bound early) was tree-killed in
   # on_signal: give its refresh child the same bounded moment to remove its temporaries
-  i=0
-  while [ "$i" -lt 30 ]; do
-    alive=""; for p in $KILLED; do kill -0 "$p" 2>/dev/null && alive=1; done
-    [ -n "$alive" ] || break
-    sleep 0.1; i=$((i + 1))
-  done
+  wait_signalled 20
   exit 0
 fi
 echo "error: REST API exited with status $API_RC" >&2

@@ -370,13 +370,13 @@ Environment variables:
 - `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-recv socket timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
 - `DNSGEEO_DOWNLOAD_TOTAL_S` (default 1800) - wall-clock cap on one download's body, so a server that trickles bytes cannot hold a refresh forever (a 40 MB list needs ~23 kB/s to fit); a truncated body is never kept
 - `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the container's own liveness probe of `/health`; booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
-- `DNSGEEO_STOP_GRACE_S` (default 6, so the drain plus teardown stays under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 20 with a 30 s `stop_grace_period`, both from `.env` (`DNSGEEO_STOP_GRACE_S` and `DNSGEEO_STOP_GRACE_PERIOD`) — raise the two together, about 10 s apart, and outside the compose only with a matching `docker run --stop-timeout`
+- `DNSGEEO_STOP_GRACE_S` (default 4, so the drain plus the helper wait plus teardown stays under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 20 with a 30 s `stop_grace_period`, both from `.env` (`DNSGEEO_STOP_GRACE_S` and `DNSGEEO_STOP_GRACE_PERIOD`) — raise the two together, about 10 s apart, and outside the compose only with a matching `docker run --stop-timeout`
 - `DNSGEEO_RESOLVE_TIMEOUT_S` (default 120) - wall-clock cap on one dnsgeeo binary run behind `/resolve`
 - `DNSGEEO_GEOIP_TOTAL_TIMEOUT_S` (default 3600, minimum 1) - total budget for one GeoLite2 refresh (both editions plus extraction)
 - `DNSGEEO_HEALTH_WEDGE_GRACE_S` (default 30) - `/health/deep` (what the container's own probe uses) answers 503 only when a resolve has been in flight this long PAST `DNSGEEO_RESOLVE_TIMEOUT_S`; a merely saturated pool is 200
 - `DNSGEEO_IMAGE_DATA_ADOPT` (default false) - for one start, let the image's copy replace a volume file that has no provenance record
 - `DNSGEEO_STARTUP_FORCE_REFRESH` (default false) - re-download every list at container start even when the volume's copies are fresh
-- `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica waits for another's refresh before serving with the data the volume already has
+- `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica's queued startup work and its daily refresh wait for another replica's refresh lock (the API is already serving while the queued work waits)
 - `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48)
 - `DNSGEEO_CITY_DB` / `DNSGEEO_ASN_DB` (override DB paths in container)
 - `DNSGEEO_WHOIS_TOOL` / `DNSGEEO_WHOIS_PYTHON` (override WHOIS helper paths)
