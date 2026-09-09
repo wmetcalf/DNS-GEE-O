@@ -165,6 +165,8 @@ def dnsgeeo_psl_private_list() -> Dict[str, Any]:
         raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None
     try:
         entries = run_dnsgeeo_psl_private_list()
+    except ResolveTimeout as exc:   # the cap and its remedies, as the REST 504 gives them
+        raise ValueError(str(exc)) from None
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
         raise ValueError(_failed(exc)) from None
     return {"results": entries}

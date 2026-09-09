@@ -236,9 +236,6 @@ class Round36PslTests(unittest.TestCase):
         self.assertTrue(a.get("appspot.com", "").startswith("Google"), a.get("appspot.com"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SeedMtimeTests(unittest.TestCase):
     def test_seed_db_keeps_the_seeds_age_and_a_future_seed_is_refreshed(self):
@@ -269,4 +266,16 @@ class SeedMtimeTests(unittest.TestCase):
             r = subprocess.run(["sh", "-c", f"GEOIP_SEED_DIR={seed} DATA_DIR={data}\n{fns}\nseed_db GeoLite2-City.mmdb {dest}"], capture_output=True, text=True, timeout=30)
             self.assertEqual(open(dest, "rb").read(), b"downloaded", r.stderr)
             self.assertFalse(geoip_fetch.needs_refresh(dest, 96))   # converged: the download, stamped now, is fresh
+            # the documented degraded path (no manifest can be written): a successful copy is still exit 0 — under set -eu a 1 ended seed_dbs
+            if os.geteuid() != 0:
+                ro = os.path.join(d, "ro"); os.makedirs(ro); os.chmod(ro, 0o555)   # DATA_DIR unwritable: no manifest can be created (manifest=""); the destination lives elsewhere
+                dest2 = os.path.join(d, "elsewhere", "GeoLite2-City.mmdb")
+                try:
+                    r = subprocess.run(["sh", "-eu", "-c", f"GEOIP_SEED_DIR={seed} DATA_DIR={ro}\n{fns}\nseed_db GeoLite2-City.mmdb {dest2}; echo rc=$?"], capture_output=True, text=True, timeout=30)
+                finally:
+                    os.chmod(ro, 0o755)
+                self.assertIn("rc=0", r.stdout, r.stderr); self.assertTrue(os.path.isfile(dest2))
 
+
+if __name__ == "__main__":
+    unittest.main()

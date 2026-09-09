@@ -874,6 +874,21 @@ class Round36Tests(unittest.TestCase):
                 with patch("tools.server_common._probe_db", side_effect=AssertionError("probed again")):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
 
+    def test_mcp_tools_pass_a_timeout_through_in_its_own_words(self):
+        # the REST surface answers a ResolveTimeout with a 504 carrying the cap and its remedies; both MCP tools must say the same
+        try:
+            from tools import mcp_server
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        boom = server_common.ResolveTimeout("dnsgeeo did not finish within 30s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
+        with patch("tools.mcp_server.run_dnsgeeo", side_effect=boom), patch("tools.mcp_server.run_dnsgeeo_psl_private_list", side_effect=boom), \
+             patch("tools.mcp_server.check_binary_config"), patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "8.8.8.8:53"}):
+            for tool, kw in ((mcp_server.dnsgeeo_resolve, {"domains": ["example.com"], "dns": "8.8.8.8:53"}), (mcp_server.dnsgeeo_psl_private_list, {})):
+                fn = getattr(tool, "fn", tool)
+                with self.assertRaises(ValueError) as cm:
+                    fn(**kw)
+                self.assertEqual(str(cm.exception), str(boom), tool)
+
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
             self.assertIsNone(server_common.default_dns())

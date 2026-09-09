@@ -166,6 +166,7 @@ seed_db() {
     rm -f "$tmp"
     echo "warning: could not seed $2 from $GEOIP_SEED_DIR/$1 (is $(dirname "$2") writable?)" >&2
   fi
+  return 0   # never the status of the last AND-list: with no manifest a SUCCESSFUL copy returned 1, and set -e ended seed_dbs (ASN never seeded) and the startup refresh with it
 }
 seed_dbs() { seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"; seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"; }   # called under the refresh lock (startup_volume_work): a seed judged newer than the volume's copy must not land on top of a sibling's fresh download
 
