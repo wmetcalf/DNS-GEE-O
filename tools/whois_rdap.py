@@ -427,7 +427,7 @@ def valid_hostname(name):
     '_' and dots, 1..253 characters. The names come from an
     unauthenticated /resolve; 'x#y.com' or 'evil.com/../x' would otherwise be interpolated into the
     RDAP URL and the answer cached under the caller's spelling."""
-    if not name or len(name) > 253:
+    if not name or len(name) > 1024:   # a size guard only, not the name bound: 267 codepoints pass the filter and are DELETED by UTS 46, so the caller's spelling may be far longer than the name (the bounds DNS applies are on the A-labels, below)
         return False
     if not all(_hostname_char(c) for c in name):
         return False
@@ -436,7 +436,7 @@ def valid_hostname(name):
     except ValueError:
         return False
     alabel = _alabel(canonical)   # the bounds DNS applies are on the A-labels (a 17-label CJK name is 70 characters as U-labels and 257 on the wire)
-    return len(alabel) <= 253 and all(len(label) <= 63 for label in alabel.split("."))
+    return len(alabel) <= 253 and all(1 <= len(label) <= 63 for label in alabel.split("."))   # 1..63: an EMPTY label (evil.duckdns..org) is dropped by the PSL matcher but not by the DDNS one, and the row named a domain the caller never sent
 
 
 def _hostname_char(c):
@@ -454,11 +454,12 @@ def canonical_hostname(name):
     """The ONE spelling every other step works on. The invariant, stated once so it is not re-derived: a Unicode
     spelling that is a name and its A-label canonicalise identically; an xn-- label that is the A-label of NO valid
     name (bad punycode, a non-canonical or refused decode) is an opaque ASCII label, its own name on the wire,
-    never answered as another and never voided. UTS 46 mapping (case, width, ignorables) then IDNA 2008, back to UTS 46 mapping (case, width, ignorables) then IDNA 2008, back
+    never answered as another and never voided. UTS 46 mapping (case, width, ignorables) then IDNA 2008, back
     to U-labels. `evil.ｄuckdns.org` (fullwidth d) and `evil.xn--90amc.xn--p1acf` are then the names the PSL
     private rules and the DDNS suffix table are written in — the raw spelling matched neither and was answered
     'not private' with duckdns.org's registrar, and 267 ignorable codepoints each minted a fresh cache key for one
-    A-label. The caller's spelling stays in the answer's `domain`. Raises ValueError for a name IDNA refuses."""
+    A-label. The caller's spelling stays in the answer's `domain`. Raises ValueError for a Unicode label IDNA
+    refuses; an xn-- label it refuses is kept opaque, as above."""
     labels = [_canonical_label(label) for label in name.split(".")]
     if any("." in label for label in labels):   # a mapping must never move a label boundary
         raise ValueError("a label maps to more than one label")

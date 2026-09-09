@@ -353,7 +353,9 @@ The compose mounts `./data` read-only at `/geoip` as a seed: put your `GeoLite2-
 and never baked into the image; alternatively set `MAXMIND_LICENSE_KEY` for the auto-download).
 Without either, the API answers with empty geo/ASN and says so at startup. The databases and the
 refreshed signal lists live in the `dnsgeeo-data` named volume (`/app/data`), so they survive
-`docker compose up --build` and are fetched once — the `-lb` compose shares that one volume across
+`docker compose up --build` and are fetched once (the volume's real docker name is `dnsgeeo-data`, not project-prefixed, so the
+`docker volume` commands below name it as written — which also means two independent deployments on ONE host share it unless
+one overrides the name) — the `-lb` compose shares that one volume across
 its four replicas, and every refresh — the startup one and the daily one — takes turns on a lock in it, so
 the GeoLite2 databases are downloaded once per refresh, not four times. Files the image ships in `data/`
 (the hand-maintained `afraid_public_domains.txt`) are synced into the volume at start the way a package

@@ -51,6 +51,8 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(whois_rdap.canonical_hostname("xn--mnchen-bja54d.de"), "xn--mnchen-bja54d.de")   # the punycode of mü<SOFT HYPHEN>nchen: the ignorable is deleted by UTS 46, so this is its own opaque name, never münchen.de (it used to share münchen.de's lookups and cache key)
         a253 = ".".join(["a" * 63] * 3) + "." + "b" * 61; self.assertEqual(len(a253), 253)
         self.assertTrue(whois_rdap.valid_hostname(a253)); self.assertFalse(whois_rdap.valid_hostname(a253 + "c"))
+        self.assertFalse(whois_rdap.valid_hostname("evil.duckdns..org"))   # an empty label: the PSL matcher dropped it and the row named duckdns.org, a domain the caller never sent, while the DDNS matcher said none
+        self.assertTrue(whois_rdap.valid_hostname("\u034f" * 250 + "muenchen.de"))   # 261 characters of caller spelling, 11 on the wire: the bound is the A-label's, not the spelling's
         self.assertTrue(whois_rdap.valid_hostname("xn--mnchen-3ya.de"))
         long_u = ".".join(["日本語"] * 17) + ".jp"   # 70 characters as U-labels, 257 as A-labels: DNS carries the latter
         self.assertFalse(whois_rdap.valid_hostname(long_u)); self.assertFalse(whois_rdap.valid_hostname(whois_rdap._alabel(".".join(["日本語"] * 16) + ".jp") + "x" * 0) if len(whois_rdap._alabel(".".join(["日本語"] * 16) + ".jp")) > 253 else False)
