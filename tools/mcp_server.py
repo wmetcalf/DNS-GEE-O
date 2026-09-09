@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Any, Dict, List, Optional
 
@@ -15,6 +16,17 @@ except ImportError:
 # collapsed every client behind one NAT onto one replica; least_conn broke every second request
 # with 404). A tool server needs no server-initiated traffic, so every request stands alone and
 # any replica can answer it. Clients that send an mcp-session-id are accepted; none is issued.
+_log = logging.getLogger("dnsgeeo.mcp")
+
+
+def _failed(exc: Exception) -> str:
+    """The binary's stderr (or its argv, when it wrote nothing) stays in the server log — it can name
+    internal hosts, resolver IPs and paths — exactly as /resolve hides it; the caller on this
+    unauthenticated port gets the same generic text."""
+    _log.error("dnsgeeo failed: %s", exc)
+    return "dnsgeeo failed; see the server log"
+
+
 app = FastMCP("DNS-GEE-O MCP")   # stateless_http is passed to run() below: the constructor form is deprecated in fastmcp 2.14
 
 
@@ -75,20 +87,23 @@ def dnsgeeo_resolve(
         except ValueError as exc:
             raise ValueError(f"server misconfigured: the default resolver is not usable ({exc})") from exc
     check_batch(domains)
-    results = run_dnsgeeo(
-        domains=domains,
-        dns=dns,
-        timeout_ms=timeout_ms,
-        parallel=parallel,
-        prefer_ipv6=prefer_ipv6,
-        check_malicious=check_malicious,
-        city_db=city_db,
-        asn_db=asn_db,
-        whois=whois,
-        whois_timeout_ms=whois_timeout_ms,
-        doh=doh,
-        signals=signals,
-    )
+    try:
+        results = run_dnsgeeo(
+            domains=domains,
+            dns=dns,
+            timeout_ms=timeout_ms,
+            parallel=parallel,
+            prefer_ipv6=prefer_ipv6,
+            check_malicious=check_malicious,
+            city_db=city_db,
+            asn_db=asn_db,
+            whois=whois,
+            whois_timeout_ms=whois_timeout_ms,
+            doh=doh,
+            signals=signals,
+        )
+    except RuntimeError as exc:
+        raise ValueError(_failed(exc)) from None
     return {"results": results}
 
 
@@ -104,7 +119,10 @@ def dnsgeeo_psl_private_list() -> Dict[str, Any]:
     Returns:
         Dictionary with "results" key containing list of {suffix, owner} entries
     """
-    entries = run_dnsgeeo_psl_private_list()
+    try:
+        entries = run_dnsgeeo_psl_private_list()
+    except RuntimeError as exc:
+        raise ValueError(_failed(exc)) from None
     return {"results": entries}
 
 

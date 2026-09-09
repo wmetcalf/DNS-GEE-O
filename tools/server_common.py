@@ -54,8 +54,10 @@ def allowed_dns() -> set:
 
 
 def default_dns() -> Optional[str]:
-    """The resolver(s) a request that names none is sent to (DNSGEEO_DEFAULT_DNS), or None = the binary's own."""
-    return os.environ.get("DNSGEEO_DEFAULT_DNS", "").strip() or None
+    """The resolver(s) a request that names none is sent to: DNSGEEO_DEFAULT_DNS, else the `dns=` of the
+    binary's own config file (what the binary would use when no --dns is passed — install.sh writes one),
+    else None = the binary's built-in 8.8.8.8/8.8.4.4."""
+    return os.environ.get("DNSGEEO_DEFAULT_DNS", "").strip() or _binary_config("dns") or None
 
 
 def effective_dns(requested: Optional[str]) -> Optional[str]:
@@ -83,12 +85,18 @@ def normalize_dns(dns: Optional[str]) -> Optional[str]:
     return (dns or "").strip() or None
 
 
-def _binary_config_doh() -> Optional[bool]:
-    """The binary's own `doh=` setting: the same files, order and first-found rule as
-    cmd/dnsgeeo/config_loader.go (a bare-metal install writes ~/.config/dnsgeeo/dnsgeeo.conf with
-    doh=true, and run_dnsgeeo passes no --doh when neither the request nor DNSGEEO_DOH speaks)."""
+def _config_paths() -> list:
+    """The binary's own config files, in its order (cmd/dnsgeeo/config_loader.go defaultConfigPaths)."""
     home = os.environ.get("HOME") or os.path.expanduser("~")
-    for path in (os.path.join(home, ".config", "dnsgeeo", "dnsgeeo.conf"), "/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"):
+    return [os.path.join(home, ".config", "dnsgeeo", "dnsgeeo.conf"), "/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"]
+
+
+def _binary_config(key: str) -> Optional[str]:
+    """One key of the binary's own config file — the same files, order, first-found rule, key spelling
+    and quote stripping as config_loader.go. install.sh writes such a file (dns=..., no doh key) and
+    run_dnsgeeo passes no flag for a knob neither the request nor the environment speaks to, so the
+    binary's file is what decides then: the guards must read it the same way."""
+    for path in _config_paths():
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
                 lines = fh.read().splitlines()
@@ -98,14 +106,19 @@ def _binary_config_doh() -> Optional[bool]:
             line = line.strip()
             if not line or line[0] in "#;" or "=" not in line:
                 continue
-            key, value = line.split("=", 1)
-            if key.strip().lower().replace("_", "-") == "doh":
+            k, value = line.split("=", 1)
+            if k.strip().lower().replace("_", "-") == key:
                 v = value.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                     v = v[1:-1]
-                return v.strip().lower() in ("1", "t", "true")   # strconv.ParseBool's true spellings
+                return v.strip()
         return None
     return None
+
+
+def _binary_config_doh() -> Optional[bool]:
+    v = _binary_config("doh")
+    return None if v is None else v.lower() in ("1", "t", "true")   # strconv.ParseBool's true spellings
 
 
 def doh_effective(doh: Optional[bool]) -> bool:
@@ -141,6 +154,8 @@ def check_dns_allowed(dns: Optional[str]) -> None:
         return
     allowed = allowed_dns()
     for entry in dns.split(","):
+        if not entry.strip():   # a trailing comma: the binary's ParseServers skips empty entries too
+            continue
         if _norm_dns(entry) not in allowed:
             raise ValueError(f"dns server {entry.strip()!r} is not allowed here (DNSGEEO_ALLOWED_DNS lists the resolvers a request may name)")
 
@@ -406,12 +421,17 @@ class BodyCap:
         state = {"seen": 0, "over": False, "inner_started": False, "answered": False}
 
         async def counting_receive():
+            if state["over"]:
+                return {"type": "http.disconnect"}
             msg = await receive()
             if msg["type"] == "http.request":
                 state["seen"] += len(msg.get("body", b""))
                 if state["seen"] > self.cap:
+                    # the app sees an ENDED, truncated body — nothing more is buffered — and whatever it answers to
+                    # the broken JSON is replaced by the 413 below. Not an exception: one raised here unwound through
+                    # FastMCP's session task groups as ~54 lines of "session crashed" traceback per refused request
                     state["over"] = True
-                    raise RuntimeError("request body over MAX_BODY_BYTES")   # aborts the request before more is buffered
+                    return {"type": "http.request", "body": b"", "more_body": False}
             return msg
 
         async def guarded_send(msg):
@@ -423,7 +443,10 @@ class BodyCap:
             if msg["type"] == "http.response.start":
                 state["inner_started"] = True
             await send(msg)
-        return await self.inner(scope, counting_receive, guarded_send)
+        await self.inner(scope, counting_receive, guarded_send)
+        if state["over"] and not state["inner_started"] and not state["answered"]:   # the app answered nothing at all
+            state["answered"] = True
+            await self._reject(send)
 
     async def _reject(self, send):
         body = b'{"detail":"request body too large"}'

@@ -69,5 +69,22 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(res[0].get("error"), "invalid hostname")
 
 
+
+
+@unittest.skipIf(whois_rdap is None, "whois_rdap deps unavailable")
+class Round36WhoisTests(unittest.TestCase):
+    def test_owner_comment_rule(self):
+        f = whois_rdap.psl_owner_from_comment
+        self.assertEqual(f("Google LLC"), "Google LLC")
+        self.assertEqual(f("A2 Hosting : https://www.a2hosting.com"), "A2 Hosting")
+        self.assertEqual(f("Submitted by Tyler Hall <sysadmin@a2hosting.com>"), "")
+        self.assertEqual(f("T.Kabu <webmaster@fvg-on.net>"), "")
+        self.assertEqual(f("===END PRIVATE DOMAINS==="), "")
+
+    def test_save_cache_keeps_the_file_world_readable(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json"); whois_rdap.save_cache(p, {"a": 1})
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o644")
+
 if __name__ == "__main__":
     unittest.main()

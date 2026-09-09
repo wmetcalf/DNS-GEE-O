@@ -202,3 +202,37 @@ class Round35RefreshTests(unittest.TestCase):
             data_refresh.FAILURES.clear()
             data_refresh.refresh_signals("redis://x", "top-1m", d, 24, os.path.join(d, "no.json"), os.path.join(d, "no.dat"))
         return fake
+
+
+class Round36PslTests(unittest.TestCase):
+    PSL = ("// ===BEGIN PRIVATE DOMAINS===\n\n"
+           "// GoIP DNS Services : http://www.goip.de\n// Submitted by Christian Poulter <milchstrasse@goip.de>\ngoip.de\n\n"
+           "// Google LLC\n// Submitted by Eduardo Vela <evn@google.com>\nappspot.com\n\n"
+           "// Future Versatile Group. : https://www.fvg-on.net/\n// T.Kabu <webmaster@fvg-on.net>\n0am.jp\n\n"
+           "// Amazon : https://www.amazon.com/\n// Submitted by AWS Security <psl-maintainers@amazon.com>\n// Subsections of Amazon/subsidiaries will appear until \"concludes\" phrase\n\n"
+           "// Amazon API Gateway\n// Submitted by AWS Security <psl-maintainers@amazon.com>\n// Reference: 1c9a3bcb-f3b7-4b5d-a3e2-8d8a0f8ea0e5\nexecute-api.cn-north-1.amazonaws.com.cn\n")
+
+    def test_first_eligible_comment_names_the_owner(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "psl.dat"); open(p, "w").write(self.PSL)
+            self.assertEqual(dict(data_refresh.iter_psl_private_entries(p)), {
+                "goip.de": "GoIP DNS Services", "appspot.com": "Google LLC", "0am.jp": "Future Versatile Group.",
+                "execute-api.cn-north-1.amazonaws.com.cn": "Amazon API Gateway"})
+
+    def test_both_parsers_agree_on_the_shipped_list(self):
+        try:
+            from tools import whois_rdap
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        psl = os.path.join(os.path.dirname(__file__), "..", "data", "public_suffix_list.dat")
+        if not os.path.exists(psl):
+            self.skipTest("no checked-in PSL")
+        a = dict(data_refresh.iter_psl_private_entries(psl))
+        with patch.dict(os.environ, {"DNSGEEO_PSL_PATH": psl}):
+            whois_rdap._PSL_PRIVATE_RULES = whois_rdap._PSL_PRIVATE_OWNER_BY_SUFFIX = None
+            _, b = whois_rdap.load_psl_private_rules()
+            whois_rdap._PSL_PRIVATE_RULES = whois_rdap._PSL_PRIVATE_OWNER_BY_SUFFIX = None
+        disagree = [k for k in a if k in b and a[k] != b[k]]
+        self.assertEqual(disagree[:5], [], f"{len(disagree)} disagreements")
+        self.assertEqual([k for k, v in a.items() if "@" in v or "<" in v], [])
+        self.assertTrue(a.get("appspot.com", "").startswith("Google"), a.get("appspot.com"))

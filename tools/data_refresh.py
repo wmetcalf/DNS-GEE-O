@@ -146,26 +146,40 @@ def refresh_psl(dest_path, refresh_hours):
         log(f"Updated {dest_path}")
 
 
+def psl_owner_from_comment(comment):
+    """The organisation named by a PSL private-section comment, or '' when the line is not an owner:
+    a section marker, 'Submitted by ...', or a person with an e-mail address. The colon is optional
+    (`// Org : URL` and a bare `// Org` both occur). tools/whois_rdap.py applies the SAME rule: the two
+    producers of psl_private_owner (this redis hash, the helper's own parse) must agree."""
+    if comment.startswith("===") or "Submitted by" in comment or "@" in comment or "<" in comment:
+        return ""
+    return (comment.split(":", 1)[0] if ":" in comment else comment).strip()
+
+
 def iter_psl_private_entries(psl_path):
-    """Yield (suffix, owner) tuples from the PSL private section."""
+    """Yield (suffix, owner) tuples from the PSL private section. The owner of a block is its FIRST
+    eligible comment line (a block starts after a blank line or a rule): a maintainer's name on a
+    later line no longer overwrites the organisation."""
     in_private = False
     current_owner = ""
+    block_has_owner = False
     with open(psl_path) as f:
         for line in f:
             line = line.strip()
             if line == "// ===BEGIN PRIVATE DOMAINS===":
                 in_private = True
                 continue
-            if not in_private or not line:
+            if not in_private:
+                continue
+            if not line:
+                block_has_owner = False
                 continue
             if line.startswith("//"):
-                if not line.startswith("// ===") and "Submitted by" not in line:   # the submitter's name and e-mail are not the owner (whois_rdap.load_psl_private_rules skips them too)
-                    owner_text = line[2:].strip()
-                    if ":" in owner_text:
-                        owner_text = owner_text.split(":", 1)[0].strip()
-                    if owner_text:
-                        current_owner = owner_text
+                owner = psl_owner_from_comment(line[2:].strip())
+                if owner and not block_has_owner:
+                    current_owner, block_has_owner = owner, True
                 continue
+            block_has_owner = False
             suffix = line.lstrip("*.!").lower()
             if suffix:
                 yield suffix, current_owner

@@ -376,7 +376,7 @@ class Round35Tests(unittest.TestCase):
         os.environ.pop("DNSGEEO_DOH", None)
         with tempfile.TemporaryDirectory() as home:
             conf = os.path.join(home, ".config", "dnsgeeo"); os.makedirs(conf)
-            with patch.dict(os.environ, {"HOME": home}):
+            with patch.dict(os.environ, {"HOME": home}), patch.object(server_common, "_config_paths", lambda: [os.path.join(conf, "dnsgeeo.conf")]):
                 self.assertFalse(server_common.doh_effective(None))          # no file: the binary's default
                 open(os.path.join(conf, "dnsgeeo.conf"), "w").write("# c\nDNS_SERVERS=8.8.8.8\ndoh = true\n")
                 self.assertTrue(server_common.doh_effective(None))
@@ -399,6 +399,76 @@ class Round35Tests(unittest.TestCase):
                 fn(domains=["example.com"], dns="")
         finally:
             os.environ.pop("DNSGEEO_ALLOWED_DNS", None); os.environ.pop("DNSGEEO_DEFAULT_DNS", None)
+
+
+
+
+class Round36Tests(unittest.TestCase):
+    _client = Round34Tests._client
+
+    def test_config_file_dns_is_the_default_and_is_guarded(self):
+        c = self._client()
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "9.9.9.9:53"}):
+                os.environ.pop("DNSGEEO_DEFAULT_DNS", None); os.environ.pop("DNSGEEO_DOH", None)
+                open(conf, "w").write("dns=10.0.0.53:53\n")
+                self.assertEqual(server_common.default_dns(), "10.0.0.53:53")
+                with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 500)   # off the allowlist: fail loud, as the env default does
+                open(conf, "w").write("dns = \"9.9.9.9:53\"\n")
+                with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
+                    args = rb.call_args.args[0]; self.assertEqual(args[args.index("--dns") + 1], "9.9.9.9:53")
+                os.remove(conf)
+                self.assertIsNone(server_common.default_dns())
+
+    def test_trailing_comma_in_dns_list_is_accepted(self):
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "8.8.8.8:53"}):
+            server_common.check_dns_allowed("8.8.8.8:53,")
+            server_common.check_dns_allowed("8.8.8.8:53, ")
+            with self.assertRaises(ValueError):
+                server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
+
+    def test_mcp_hides_the_binary_stderr(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with patch("tools.mcp_server.run_dnsgeeo", side_effect=RuntimeError("dnsgeeo failed: dial tcp 10.10.4.7:53 (resolver internal-dns.corp.example)")):
+            with self.assertRaises(ValueError) as cm:
+                fn(domains=["example.com"])
+        self.assertEqual(str(cm.exception), "dnsgeeo failed; see the server log")
+        self.assertNotIn("10.10.4.7", str(cm.exception))
+
+    def test_chunked_overflow_raises_no_exception_into_the_app(self):
+        import asyncio
+        seen = {}
+
+        async def inner(scope, receive, send):
+            msgs = []
+            while True:
+                m = await receive()
+                msgs.append(m["type"])
+                if m["type"] == "http.disconnect" or not m.get("more_body", False):
+                    break
+            seen["msgs"] = msgs
+            await send({"type": "http.response.start", "status": 400, "headers": []})
+            await send({"type": "http.response.body", "body": b"bad json"})
+        chunks = [b"A" * (700 << 10), b"A" * (700 << 10)]
+        sent = []
+
+        async def receive():
+            body = chunks.pop(0) if chunks else b""
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        async def send(msg):
+            sent.append(msg)
+        asyncio.run(server_common.BodyCap(inner, 1 << 20)({"type": "http", "headers": []}, receive, send))
+        self.assertEqual(seen["msgs"], ["http.request", "http.request"])   # the app saw an ended body, no exception
+        self.assertEqual([m.get("status") for m in sent if m["type"] == "http.response.start"], [413])
+        self.assertEqual(len(sent), 2)
 
 
 if __name__ == "__main__":

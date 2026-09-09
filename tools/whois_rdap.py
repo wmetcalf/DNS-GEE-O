@@ -215,6 +215,16 @@ def ensure_aware(value):
     return value.replace(tzinfo=dt.timezone.utc)
 
 
+def psl_owner_from_comment(comment):
+    """The organisation named by a PSL private-section comment, or '' when the line is not an owner:
+    a section marker, 'Submitted by ...', or a person with an e-mail address. Blocks read
+    `// Org : URL` or a bare `// Org`, so the colon is optional (tools/data_refresh.py applies the
+    same rule to the redis hash it builds — the two producers of psl_private_owner must agree)."""
+    if comment.startswith("===") or "Submitted by" in comment or "@" in comment or "<" in comment:
+        return ""
+    return (comment.split(":", 1)[0] if ":" in comment else comment).strip()
+
+
 def load_psl_private_rules():
     global _PSL_PRIVATE_OWNER_BY_SUFFIX, _PSL_PRIVATE_RULES
     if _PSL_PRIVATE_RULES is not None and _PSL_PRIVATE_OWNER_BY_SUFFIX is not None:
@@ -222,6 +232,7 @@ def load_psl_private_rules():
 
     owners = {}
     rules = []
+    block_has_owner = False
     # publicsuffixlist stores the PSL data in its package
     import publicsuffixlist
     env_psl_path = os.environ.get("DNSGEEO_PSL_PATH", "")
@@ -243,14 +254,14 @@ def load_psl_private_rules():
                 if not in_private:
                     continue
                 if not line:
+                    block_has_owner = False   # a blank line starts a new block: its first eligible comment is the owner
                     continue
                 if line.startswith("//"):
-                    comment = line[2:].strip()
-                    if "Submitted by" in comment:
-                        continue
-                    if ":" in comment:
-                        current_owner = comment.split(":", 1)[0].strip()
+                    owner = psl_owner_from_comment(line[2:].strip())
+                    if owner and not block_has_owner:
+                        current_owner, block_has_owner = owner, True
                     continue
+                block_has_owner = False   # a rule line ends the block (the next comment names the next owner)
                 rule_raw = line.split()[0]
                 is_exception = rule_raw.startswith("!")
                 rule_body = rule_raw[1:] if is_exception else rule_raw
@@ -549,6 +560,7 @@ def save_cache(path, data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
+        os.chmod(tmp, 0o644)   # mkstemp is 0600; keep the file world-readable like before (the CLI and the API may share it under different users)
         os.replace(tmp, path)
     except BaseException:
         try:
