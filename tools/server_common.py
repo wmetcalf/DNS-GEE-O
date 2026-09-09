@@ -74,7 +74,11 @@ MAX_DOMAINS_BYTES = 100_000   # counted in UTF-8 BYTES, which is what execve cou
 
 
 def check_batch(domains) -> None:
-    """Raise ValueError when the domains list could not become one argv element."""
+    """Raise ValueError when the domains list could not become one argv element — or is empty (the MCP
+    tool has no pydantic min_length: this is the caller's error, named to the caller, never the
+    generic 'dnsgeeo failed' the binary's own failures get)."""
+    if not domains:
+        raise ValueError("domains list is empty")
     if len(domains) > MAX_DOMAINS:
         raise ValueError(f"domains list too large: at most {MAX_DOMAINS} names per request")
     if sum(len(str(d).encode("utf-8")) for d in domains) + len(domains) > MAX_DOMAINS_BYTES:

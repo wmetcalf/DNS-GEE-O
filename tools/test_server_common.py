@@ -453,8 +453,7 @@ class Round36Tests(unittest.TestCase):
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
                 r = c.post("/resolve", json={"domains": ["example.com"], "doh": False})
         self.assertEqual(r.status_code, 400); self.assertIn("doh=false", r.json()["detail"]); self.assertNotIn("dns.google", r.json()["detail"])
-        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "internal-dns.corp.example:53", "DNSGEEO_DEFAULT_DNS": "internal-dns.corp.example:53"}):
-            os.environ.pop("DNSGEEO_DOH", None)
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "internal-dns.corp.example:53", "DNSGEEO_DEFAULT_DNS": "internal-dns.corp.example:53", "DNSGEEO_DOH": "false"}):   # pinned: unset, the HOST's dnsgeeo.conf would decide
             r = c.post("/resolve", json={"domains": ["example.com"], "doh": True})
         self.assertEqual(r.status_code, 400); self.assertNotIn("internal-dns", r.text)   # the SERVER's resolver never reaches the body
         try:
@@ -482,6 +481,18 @@ class Round36Tests(unittest.TestCase):
             server_common.check_dns_allowed("8.8.8.8:53, ")
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
+
+    def test_mcp_empty_domains_is_the_callers_error(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with self.assertRaises(ValueError) as cm:
+            fn(domains=[])
+        self.assertEqual(str(cm.exception), "domains list is empty")
+        with self.assertRaises(ValueError):
+            server_common.check_batch([])
 
     def test_mcp_hides_a_spawn_failure_too(self):
         try:

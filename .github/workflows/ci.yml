@@ -18,9 +18,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Python tests (server_common: binary runner, timeouts, process groups)
+      - name: "Python tests (server_common: binary runner, timeouts, process groups)"
         run: |
-          python -m pip install --quiet pytest -r tools/requirements.txt
+          python -m pip install --quiet -r tools/requirements.txt -r tools/requirements-dev.txt
           python -m pytest -q
       - name: Docker build
         run: docker build -t dnsgeeo:ci .
