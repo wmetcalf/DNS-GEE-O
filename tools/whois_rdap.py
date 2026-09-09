@@ -499,6 +499,14 @@ def rdap_registrar_info(rdap_data):
     return None, None
 
 
+def _iso(value):
+    """A python-whois date field as ISO text, or None: the field may be missing, a datetime, a list of them, or the RAW
+    string python-whois could not parse ('0000-00-00', 'not defined') — normalize_datetime answers None for those, and
+    calling .isoformat() on that None dropped every WHOIS field of the entry and its cache payload, for good."""
+    parsed = normalize_datetime(value) if value else None
+    return parsed.isoformat() if parsed else None
+
+
 def whois_lookup(domain):
     res = whois.whois(domain)
     created = normalize_datetime(res.creation_date)
@@ -515,10 +523,8 @@ def whois_lookup(domain):
     registrant_address = ", ".join(dict.fromkeys(registrant_address_parts)) if registrant_address_parts else None
     return {
         "created_at": created.isoformat() if created else None,
-        "expiration_date": (lambda e: e.isoformat() if e else None)(normalize_datetime(res.expiration_date) if res.expiration_date else None),   # the PARSED value is guarded: '0000-00-00'/'unknown' survive python-whois as strings and used to drop every field
-        "updated_date": normalize_datetime(res.updated_date).isoformat()
-        if res.updated_date
-        else None,
+        "expiration_date": _iso(res.expiration_date),   # the PARSED value is guarded: '0000-00-00'/'unknown' survive python-whois as strings and used to drop every field
+        "updated_date": _iso(res.updated_date),
         "registrar": res.registrar,
         "name_servers": list(res.name_servers) if res.name_servers else None,
         "registrant_org": registrant_org,

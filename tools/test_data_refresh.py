@@ -270,6 +270,20 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(open(dest).read(), "good.example\n")   # the volume's good list survives
         srv.shutdown()
 
+    def test_an_empty_download_is_a_failure(self):
+        import http.server, threading
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": ""}):
+                data_refresh.FAILURES.clear(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest)
+            self.assertFalse(ok); self.assertEqual(open(dest).read(), "good.example\n")   # a 200 with no body must not replace the good list
+        srv.shutdown()
+
     def test_a_future_mtime_is_refreshed(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "x"); open(p, "w").write("x"); f = os.path.getmtime(p) + 30 * 86400; os.utime(p, (f, f))

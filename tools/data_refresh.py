@@ -121,6 +121,8 @@ def download_url(url, dest_path):
             head = fh.read(512).lstrip()   # replaced the volume's good list and became the signal set; no source of ours is markup
         if ctype.startswith("text/html") or head[:1] == b"<":
             raise ValueError(f"the response is an HTML page, not the list ({ctype or 'no content-type'}; body starts {head[:40]!r})")
+        if os.path.getsize(tmp_path) == 0:   # a 200 with Content-Length: 0 passed every check and replaced the good list with nothing (and stamped it fresh)
+            raise ValueError("the response body is empty; no source of ours is an empty file")
         os.chmod(tmp_path, 0o644)   # mkstemp is 0600; keep the file world-readable like before
         os.replace(tmp_path, dest_path)
         return True

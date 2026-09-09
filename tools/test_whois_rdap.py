@@ -188,9 +188,16 @@ class Round36WhoisTests(unittest.TestCase):
                 finally:
                     os.chmod(d, 0o755)
 
-    def test_a_bad_expiration_date_does_not_drop_the_entry(self):
-        self.assertIsNone(whois_rdap.normalize_datetime("0000-00-00"))
-        self.assertIsNone(whois_rdap.normalize_datetime("not defined"))
+    def test_a_bad_date_field_does_not_drop_the_entry(self):
+        # python-whois hands back the RAW string when no date format matches ('0000-00-00', 'not defined'): the entry must keep
+        # its other fields — through whois_lookup itself, not the date parser alone (a guard on one field left its twin unguarded)
+        import datetime as dt, types
+        fake = types.SimpleNamespace(creation_date=dt.datetime(2020, 1, 2, tzinfo=dt.timezone.utc), expiration_date="0000-00-00", updated_date="not defined",
+                                     registrar="Stub Registrar", name_servers=["ns1.example"], emails=None, org=None, address=None, city=None, state=None, country=None, zipcode=None, dnssec=None, status=None, registrant_postal_code=None)
+        with patch.object(whois_rdap.whois, "whois", lambda domain: fake):
+            info, created = whois_rdap.whois_lookup("example.com")
+        self.assertEqual(info.get("registrar"), "Stub Registrar"); self.assertIsNone(info.get("expiration_date")); self.assertIsNone(info.get("updated_date"))
+        self.assertIsNotNone(created)
 
     def test_an_afraid_list_that_is_not_utf8_is_skipped_not_fatal(self):
         with tempfile.TemporaryDirectory() as d:
