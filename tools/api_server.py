@@ -10,10 +10,10 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import ResolveTimeout, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from tools.server_common import ResolveTimeout, check_dns_allowed, run_dnsgeeo, run_dnsgeeo_psl_private_list
 except ImportError:
     import server_common
-    from server_common import ResolveTimeout, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from server_common import ResolveTimeout, check_dns_allowed, run_dnsgeeo, run_dnsgeeo_psl_private_list
 
 
 class ResolveRequest(BaseModel):
@@ -73,6 +73,10 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         # server-configured only (DNSGEEO_CITY_DB / DNSGEEO_ASN_DB): a caller-supplied path was a
         # filesystem-existence oracle (an existing file -> the binary's DB error -> 500; a missing one -> 200)
         raise HTTPException(status_code=400, detail="city_db/asn_db are server-configured; they cannot be set per request")
+    try:
+        check_dns_allowed(req.dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         results = run_dnsgeeo(
             domains=req.domains,

@@ -365,6 +365,12 @@ the API ending on its own exits the container non-zero (its own status, or 1), a
 resolve stuck past its own timeout (`/health/deep`, three probes 30 s apart, after a 5-minute grace) is ended the same
 way, so `restart: unless-stopped` brings back a fresh one in both cases.
 
+**Renamed volume (deployments of this branch before the volume was named):** the volume used to be
+project-prefixed (`dnsgeeo_dnsgeeo-data`, or `<project>_dnsgeeo-data`); `docker compose up` now binds
+`dnsgeeo-data` and leaves the old one dangling. Copy it across once:
+`docker run --rm -v dnsgeeo_dnsgeeo-data:/src:ro -v dnsgeeo-data:/dst busybox cp -a /src/. /dst/`
+(then `docker volume rm dnsgeeo_dnsgeeo-data`).
+
 **Migrating from the old `./data` bind mount:** the volume is seeded from the image (which carries no
 `data/sublime/` lists) and by the first refresh. Curated lists, a pinned `lolfsaas.json` or PSL that lived in
 `./data` are NOT picked up on their own — copy them into the volume once, before the first `up`:
@@ -376,6 +382,7 @@ Environment variables:
 - `DNSGEEO_DOWNLOAD_TOTAL_S` (default 1800) - wall-clock cap on one download's body, so a server that trickles bytes cannot hold a refresh forever (a 40 MB list needs ~23 kB/s to fit); a truncated body is never kept
 - `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the container's own liveness probe of `/health`; booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
 - `DNSGEEO_STOP_GRACE_S` (default 4, so the drain plus the helper wait plus teardown stays under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 20 with a 30 s `stop_grace_period`, both from `.env` (`DNSGEEO_STOP_GRACE_S` and `DNSGEEO_STOP_GRACE_PERIOD`) — raise the two together, about 10 s apart, and outside the compose only with a matching `docker run --stop-timeout`
+- `DNSGEEO_ALLOWED_DNS` - the resolvers a `/resolve` request or the MCP tool may name in `dns` (comma-separated `host:port` or `https://` DoH URLs); default: 8.8.8.8, 8.8.4.4, 9.9.9.9 and their DoH endpoints. Anything else is refused (400): a caller-supplied resolver is an outbound request from this server, and the API port is unauthenticated
 - `DNSGEEO_RESOLVE_TIMEOUT_S` (default 120) - wall-clock cap on one dnsgeeo binary run behind `/resolve` (the `-lb` stack's nginx `proxy_read_timeout`, 150 s in `tools/nginx-lb.conf`, must stay above it)
 - `DNSGEEO_GEOIP_TOTAL_TIMEOUT_S` (default 3600, minimum 1) - total budget for one GeoLite2 refresh (both editions plus extraction)
 - `DNSGEEO_HEALTH_WEDGE_GRACE_S` (default 30) - `/health/deep` (what the container's own probe uses) answers 503 only when a resolve has been in flight this long PAST `DNSGEEO_RESOLVE_TIMEOUT_S`; a merely saturated pool is 200
@@ -410,9 +417,9 @@ python -m tools.api_server
 Example request:
 
 ```bash
-curl -s http://localhost:8080/resolve \\
-  -H 'content-type: application/json' \\
-  -d '{\"domains\":[\"microsoft.com\"],\"check_malicious\":true,\"whois\":true}'
+curl -s http://localhost:8080/resolve \
+  -H 'content-type: application/json' \
+  -d '{"domains":["microsoft.com"],"check_malicious":true,"whois":true}'
 ```
 
 PSL private list:

@@ -4,9 +4,9 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from tools.server_common import check_dns_allowed, run_dnsgeeo, run_dnsgeeo_psl_private_list
 except ImportError:
-    from server_common import run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from server_common import check_dns_allowed, run_dnsgeeo, run_dnsgeeo_psl_private_list
 
 
 # STATELESS streamable HTTP: a session bound to one replica cannot be balanced (the lb's ip_hash
@@ -47,7 +47,7 @@ def dnsgeeo_resolve(
 
     Args:
         domains: List of domain names or IP addresses to resolve
-        dns: Comma-separated DNS servers (default: "8.8.8.8:53,8.8.4.4:53"; under DoH only servers with a known DoH endpoint — 8.8.8.8, 8.8.4.4, 9.9.9.9 — are accepted)
+        dns: Comma-separated DNS servers (default: "8.8.8.8:53,8.8.4.4:53"); only resolvers on the server's allowlist are accepted — 8.8.8.8, 8.8.4.4, 9.9.9.9 and their DoH endpoints, plus whatever DNSGEEO_ALLOWED_DNS adds
         timeout_ms: Per-host timeout in milliseconds (default: 2000)
         parallel: Max concurrent lookups (default: 64)
         prefer_ipv6: Include AAAA records (default: true)
@@ -64,6 +64,7 @@ def dnsgeeo_resolve(
     """
     if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
+    check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
     results = run_dnsgeeo(
         domains=domains,
         dns=dns,

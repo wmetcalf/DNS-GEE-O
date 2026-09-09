@@ -152,15 +152,15 @@ class RedactionAndHelperTests(unittest.TestCase):
 class RelayAndOracleTests(unittest.TestCase):
     def test_stderr_relay_is_redacted(self):
         """The [dnsgeeo] relay of the binary's stderr to the server log carries no credential."""
-        import io, contextlib, stat
-        d = tempfile.mkdtemp(); fake = os.path.join(d, "fake-dnsgeeo")
-        with open(fake, "w") as f:
-            f.write('#!/bin/sh\necho \'signals: invalid redis URL: parse "redis://user:pa/ss@h:6379/0": invalid port ":pa" after host\' >&2\nexit 1\n')
-        os.chmod(fake, stat.S_IRWXU)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            with self.assertRaises(subprocess.CalledProcessError):
-                server_common._run_binary([fake], dict(os.environ))
+        import io, contextlib
+        with tempfile.TemporaryDirectory() as d:   # via sh: $TMPDIR may be noexec
+            fake = os.path.join(d, "fake-dnsgeeo.sh")
+            with open(fake, "w") as f:
+                f.write('echo \'signals: invalid redis URL: parse "redis://user:pa/ss@h:6379/0": invalid port ":pa" after host\' >&2\nexit 1\n')
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    server_common._run_binary(["/bin/sh", fake], dict(os.environ))
         self.assertIn("[dnsgeeo]", err.getvalue()); self.assertNotIn("pa/ss", err.getvalue()); self.assertNotIn(":pa", err.getvalue())
 
     def test_db_paths_are_not_a_request_oracle(self):
@@ -174,6 +174,48 @@ class RelayAndOracleTests(unittest.TestCase):
         with patch("tools.server_common._run_binary", return_value=b"[]"):
             codes = {p: client.post("/resolve", json={"domains": ["example.com"], "city_db": p}).status_code for p in ("/etc/hostname", "/no/such/file")}
         self.assertEqual(set(codes.values()), {400}, codes)   # the same answer whether or not the path exists
+
+
+class RequestSurfaceTests(unittest.TestCase):
+    """What a caller may steer: resolvers only from the allowlist, never a server path."""
+
+    def test_dns_allowlist(self):
+        os.environ.pop("DNSGEEO_ALLOWED_DNS", None)
+        for ok in ("8.8.8.8:53", "8.8.8.8", "https://dns.google/dns-query", "9.9.9.9:53,8.8.4.4:53", None):
+            server_common.check_dns_allowed(ok)
+        for bad in ("https://10.0.0.7:8500/v1/kv/secret", "169.254.169.254:80", "8.8.8.8:53,10.0.0.1:53", "https://dns.google/dns-query?x=1"):
+            with self.assertRaises(ValueError, msg=bad):
+                server_common.check_dns_allowed(bad)
+        os.environ["DNSGEEO_ALLOWED_DNS"] = "10.0.0.53:53, https://doh.corp.example/dns-query"
+        try:
+            server_common.check_dns_allowed("10.0.0.53:53,https://doh.corp.example/dns-query")
+            with self.assertRaises(ValueError):
+                server_common.check_dns_allowed("8.8.8.8:53")   # the operator's list REPLACES the default
+        finally:
+            os.environ.pop("DNSGEEO_ALLOWED_DNS")
+
+    def test_api_refuses_a_foreign_resolver(self):
+        from unittest.mock import patch
+        try:
+            from fastapi.testclient import TestClient
+            from tools.api_server import app
+            client = TestClient(app, raise_server_exceptions=False)
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"fastapi test client unavailable: {exc}")
+        with patch("tools.server_common._run_binary", return_value=b"[]"):
+            self.assertEqual(client.post("/resolve", json={"domains": ["example.com"], "dns": "https://10.0.0.7:8500/x"}).status_code, 400)
+            self.assertEqual(client.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+
+    def test_mcp_tool_guards(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001 — fastmcp may be absent
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with self.assertRaises(ValueError):
+            fn(domains=["example.com"], city_db="/etc/hostname")
+        with self.assertRaises(ValueError):
+            fn(domains=["example.com"], dns="https://10.0.0.7:8500/x")
 
 
 if __name__ == "__main__":

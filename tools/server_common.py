@@ -29,6 +29,37 @@ def _redact(text: str) -> str:
     return "\n".join(out)
 
 
+# The resolvers a REQUEST may name. The binary passes any https:// URL straight to its DoH transport
+# and any host:port to its UDP/TCP resolver, so an unauthenticated caller of /resolve or the MCP tool
+# could make this server POST to an attacker-chosen internal host, or port-scan through it.
+# Operators extend the list with DNSGEEO_ALLOWED_DNS (comma-separated host:port or https:// URLs);
+# an unset or empty variable keeps the built-in set. The CLI/runner itself is not restricted.
+_DEFAULT_ALLOWED_DNS = ("8.8.8.8:53", "8.8.4.4:53", "9.9.9.9:53",
+                        "https://dns.google/dns-query", "https://dns.quad9.net/dns-query")
+
+
+def _norm_dns(entry: str) -> str:
+    e = entry.strip()
+    if e.startswith("https://") or ":" in e or not e:
+        return e
+    return e + ":53"   # a bare IPv4/hostname means port 53, as the binary reads it
+
+
+def allowed_dns() -> set:
+    raw = os.environ.get("DNSGEEO_ALLOWED_DNS", "").strip()
+    return {_norm_dns(x) for x in (raw.split(",") if raw else _DEFAULT_ALLOWED_DNS) if x.strip()}
+
+
+def check_dns_allowed(dns: Optional[str]) -> None:
+    """Raise ValueError naming the first resolver a request asked for that is not on the allowlist."""
+    if not dns:
+        return
+    allowed = allowed_dns()
+    for entry in dns.split(","):
+        if _norm_dns(entry) not in allowed:
+            raise ValueError(f"dns server {entry.strip()!r} is not allowed here (DNSGEEO_ALLOWED_DNS lists the resolvers a request may name)")
+
+
 def env_bool(name: str, default: bool = False) -> bool:
     """ONE reading of a boolean knob for every consumer (the composes spell their flags "true", the
     supervisor's bool_or takes 1/true/yes/on): a spelling that turns the supervisor's gate on must
