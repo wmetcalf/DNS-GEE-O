@@ -9,7 +9,11 @@ except ImportError:
     from server_common import run_dnsgeeo, run_dnsgeeo_psl_private_list
 
 
-app = FastMCP("DNS-GEE-O MCP")
+# STATELESS streamable HTTP: a session bound to one replica cannot be balanced (the lb's ip_hash
+# collapsed every client behind one NAT onto one replica; least_conn broke every second request
+# with 404). A tool server needs no server-initiated traffic, so every request stands alone and
+# any replica can answer it. Clients that send an mcp-session-id are accepted; none is issued.
+app = FastMCP("DNS-GEE-O MCP", stateless_http=True)
 
 
 @app.tool()

@@ -166,8 +166,13 @@ SIGNAL_LIVE_KEYS = (
 )
 
 
-def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
-    """Download signal lists and load into Redis."""
+def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_path=None, psl_path=None):
+    """Download signal lists and load into Redis. The lolfsaas/PSL paths are the ones main()
+    downloaded to (DNSGEEO_LOLFSAAS_DB / DNSGEEO_PSL_PATH); the afraid list is
+    DNSGEEO_AFRAID_DOMAINS_PATH, as whois_rdap reads it — re-deriving fixed names under data_dir
+    made every documented path knob load an EMPTY key without a word."""
+    lolfsaas_path = lolfsaas_path or os.path.join(data_dir, "lolfsaas.json")
+    psl_path = psl_path or os.path.join(data_dir, "public_suffix_list.dat")
     sublime_dir = os.path.join(data_dir, "sublime")
     os.makedirs(sublime_dir, exist_ok=True)
 
@@ -289,7 +294,7 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
         rename_pairs.append((staging, "signals:url_shorteners"))
 
     # Load afraid public registration domains
-    afraid_path = os.path.join(data_dir, "afraid_public_domains.txt")
+    afraid_path = os.environ.get("DNSGEEO_AFRAID_DOMAINS_PATH") or os.path.join(data_dir, "afraid_public_domains.txt")
     load_set(afraid_path, "signals:afraid_public_reg")
 
     # Load Tranco as sorted set
@@ -315,7 +320,6 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
                 rename_pairs.append((staging, "signals:tranco"))
 
     # Load LOLFSaaS as hash
-    lolfsaas_path = os.path.join(data_dir, "lolfsaas.json")
     if os.path.exists(lolfsaas_path):
         staging = "signals:lolfsaas" + S
         pipe.delete(staging)
@@ -341,7 +345,6 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
         rename_pairs.append((staging, "signals:lolfsaas"))
 
     # Load PSL private suffixes
-    psl_path = os.path.join(data_dir, "public_suffix_list.dat")
     if os.path.exists(psl_path):
         staging = "signals:psl_private" + S
         pipe.delete(staging)
@@ -406,16 +409,22 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
         # that one key, forever, behind a generic "pipeline failed"
         staged = [(sk, lk) for sk, lk in rename_pairs if r.exists(sk)]
         swapped = {lk for _, lk in staged}
+        absent = []
         for lk in SIGNAL_LIVE_KEYS:   # EVERY source, not only those that reached rename_pairs
             if lk not in swapped:
-                log(f"warning: {lk} produced no rows this refresh; keeping the previous data for it")
+                if r.exists(lk):
+                    log(f"warning: {lk} produced no rows this refresh; keeping the previous data for it")
+                else:   # redis has no volume in either compose: after an `up` there IS no previous data
+                    absent.append(lk)
+                    log(f"warning: {lk} produced no rows this refresh and redis holds NO previous data for it: every lookup against it misses")
         rename_pipe = r.pipeline(transaction=True)
         for staging_key, live_key in staged:
             rename_pipe.rename(staging_key, live_key)
         rename_pipe.execute()
         # Update timestamp after successful swap
         r.set("signals:last_refresh", str(int(timemod.time())))
-        log("Signal data loaded into Redis")
+        log(f"Signal data loaded into Redis: {len(swapped)} of {len(SIGNAL_LIVE_KEYS)} sources swapped"
+            + (f", {len(absent)} ABSENT ({', '.join(k.split(':', 1)[1] for k in absent)})" if absent else ""))
     except Exception as exc:
         log(f"Redis pipeline failed: {exc}")
         # Clean up staging keys on failure
@@ -436,7 +445,13 @@ def refresh_geoip(refresh_hours):
             import subprocess
 
             env = os.environ.copy()
-            env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours)
+            # force (0) and missing-only (never) are this run's decisions and override; otherwise the
+            # operator's DNSGEEO_GEOIP_REFRESH_HOURS stands (geoip_fetch's own default, 96, when unset) —
+            # stamping the daily cadence over it re-downloaded both editions every day on one key
+            if refresh_hours <= 0 or refresh_hours >= 10**9 or not env.get("DNSGEEO_GEOIP_REFRESH_HOURS", "").strip():
+                env["DNSGEEO_GEOIP_REFRESH_HOURS"] = str(refresh_hours) if refresh_hours <= 0 or refresh_hours >= 10**9 else env.pop("DNSGEEO_GEOIP_REFRESH_HOURS", None) or ""
+                if not env["DNSGEEO_GEOIP_REFRESH_HOURS"]:
+                    del env["DNSGEEO_GEOIP_REFRESH_HOURS"]   # unset: geoip_fetch's documented default (96 h)
             # its OWN total budget (two ~70 MB archives + extraction), not a multiple of the
             # per-download socket timeout; on expiry TERM first so the child's handler removes
             # its temporaries, KILL only if it ignores that
@@ -499,7 +514,7 @@ def main():
             )
         tranco_tier = os.environ.get("DNSGEEO_TRANCO_TIER", "10k")
         data_dir = os.path.dirname(lolfsaas_path) or "/app/data"
-        refresh_signals(redis_url, tranco_tier, data_dir, effective_hours)
+        refresh_signals(redis_url, tranco_tier, data_dir, effective_hours, lolfsaas_path=lolfsaas_path, psl_path=psl_path)
 
     return 0
 

@@ -442,25 +442,22 @@ Tool name:
 - `dnsgeeo_resolve` with the same parameters as `/resolve`
 - `dnsgeeo_psl_private_list` to fetch PSL private suffixes
 
-Example MCP session (HTTP transport on port `9091` when using `docker compose`):
+Example MCP session (HTTP transport on port `9091` when using `docker compose`). The server runs
+streamable HTTP **stateless**: no `mcp-session-id` is issued or required, every request stands
+alone, and the `-lb` stack spreads them across replicas by load (a client that sends a session id
+is accepted; it is simply not needed):
 
 ```bash
-SESSION=$(curl -s -D - -o /dev/null -H 'Accept: application/json, text/event-stream' http://localhost:9091/mcp \\
-  | awk 'tolower($1)==\"mcp-session-id:\"{print $2}' | tr -d '\\r')
-
-curl -N -s -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \\
-  -H \"mcp-session-id: $SESSION\" \\
-  -d '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"0\"}}}' \\
+# initialize (the reply is an SSE `event: message` frame)
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' \
   http://localhost:9091/mcp
-
-curl -N -s -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \\
-  -H \"mcp-session-id: $SESSION\" \\
-  -d '{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/list\"}' \\
-  http://localhost:9091/mcp
-
-curl -N -s -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \\
-  -H \"mcp-session-id: $SESSION\" \\
-  -d '{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"dnsgeeo_resolve\",\"arguments\":{\"domains\":[\"microsoft.com\"],\"check_malicious\":true,\"whois\":true}}}' \\
+# list the tools
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":"2","method":"tools/list"}' http://localhost:9091/mcp
+# call one
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":"3","method":"tools/call","params":{"name":"dnsgeeo_resolve","arguments":{"domains":["example.com"],"whois":true}}}' \
   http://localhost:9091/mcp
 ```
 
