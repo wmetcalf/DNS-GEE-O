@@ -819,7 +819,7 @@ class Round36Tests(unittest.TestCase):
                     if flaky["n"] == 1:
                         raise OSError(11, "Resource temporarily unavailable")   # fork failed this once
                     return real_exec(args, env, timeout)
-                with patch.object(server_common, "_exec_binary", once), patch.object(server_common, "_DB_UNAVAILABLE", {}), patch.object(server_common, "_DB_UNAVAILABLE_S", 0.0):
+                with patch.object(server_common, "_exec_binary", once), patch.object(server_common, "_DB_UNAVAILABLE", {}):   # the memo window at its DEFAULT: a spawn failure is never memoised
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
                 self.assertEqual(flaky["n"], 2)

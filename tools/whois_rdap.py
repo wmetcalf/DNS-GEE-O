@@ -575,7 +575,10 @@ def save_cache(path, data):
             raise
         import fcntl
         with open(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "w", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:   # a filesystem without flock: write unlocked (as the old open(path, "w") did) rather than never save there
+                print(f"warning: whois cache {path} cannot be locked ({exc}); rewriting it unlocked", file=sys.stderr)
             body = json.dumps(data)   # serialised BEFORE the truncate: a failing dump must not leave an empty cache
             handle.truncate(0)
             handle.write(body)

@@ -239,7 +239,13 @@ _DB_PROBE_LOCK = threading.Lock()
 
 
 class _ProbeUnavailable(Exception):
-    """The probe could not RUN (spawn failure, timeout): not a verdict on the database, never cached — retried next request."""
+    """The probe could not RUN: not a verdict on the database, never cached as one. ``memo``: True for a hang (a
+    retry costs the full probe cap under the lock: remembered for _DB_UNAVAILABLE_S), False for a spawn failure
+    (a retry costs microseconds: the very next request probes again)."""
+
+    def __init__(self, msg: str, memo: bool) -> None:
+        super().__init__(msg)
+        self.memo = memo
 
 
 def _probe_db(key: str, path: str) -> Optional[str]:
@@ -257,9 +263,9 @@ def _probe_db(key: str, path: str) -> Optional[str]:
     try:   # the resolve path's own runner: in-flight for /health/deep, its own process group, killed on the timeout, stderr in the log
         _exec_binary(args, os.environ.copy(), timeout=min(30.0, float(resolve_timeout())))
     except ResolveTimeout as exc:   # the resolve message's remedies (fewer domains, DNSGEEO_RESOLVE_TIMEOUT_S) do not apply to a one-address probe
-        raise _ProbeUnavailable(f"the binary hung for {min(30.0, float(resolve_timeout()))}s opening it (probe killed): the database, or the binary, is wedged") from exc
+        raise _ProbeUnavailable(f"the binary hung for {min(30.0, float(resolve_timeout()))}s opening it (probe killed): the database, or the binary, is wedged", memo=True) from exc
     except OSError as exc:
-        raise _ProbeUnavailable(f"the binary could not be probed with it ({exc})") from exc
+        raise _ProbeUnavailable(f"the binary could not be probed with it ({exc})", memo=False) from exc
     except subprocess.CalledProcessError as exc:
         err = _redact((exc.stderr or b"").decode("utf-8", "replace")).strip().splitlines()
         return f"the binary exits on it (rc={exc.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
@@ -284,17 +290,19 @@ def _check_db(key: str, path: str, src: str) -> None:
     with _DB_PROBE_LOCK:   # one probe per new file version, not one per concurrent request
         if ident not in _DB_VERDICT:
             recent = _DB_UNAVAILABLE.get(ident)
-            if recent and time.monotonic() - recent[0] < _DB_UNAVAILABLE_S:   # a probe just failed to run: refuse without another 30 s wait
-                raise BinaryConfigError(f"{src}={path}: {recent[1]} (retried after {_DB_UNAVAILABLE_S:.0f}s)")
+            if recent and time.monotonic() - recent[0] < _DB_UNAVAILABLE_S:   # a probe just hung: refuse without another 30 s wait
+                raise BinaryConfigError(f"{src}={path}: {recent[1]} — that probe was {time.monotonic() - recent[0]:.0f}s ago; not probed again for {_DB_UNAVAILABLE_S:.0f}s "
+                                        "(this request spawned nothing)")
             if len(_DB_VERDICT) >= 64:
                 _DB_VERDICT.clear()
             try:
                 _DB_VERDICT[ident] = _probe_db(key, path)   # the binary's verdict, either way, is what gets cached
                 _DB_UNAVAILABLE.pop(ident, None)
-            except _ProbeUnavailable as exc:   # a probe that could not run says nothing about the file: refuse THIS request, remember why briefly
-                if len(_DB_UNAVAILABLE) >= 64:
-                    _DB_UNAVAILABLE.clear()
-                _DB_UNAVAILABLE[ident] = (time.monotonic(), str(exc))
+            except _ProbeUnavailable as exc:   # a probe that could not run says nothing about the file: refuse THIS request; remember a HANG briefly
+                if exc.memo:
+                    if len(_DB_UNAVAILABLE) >= 64:
+                        _DB_UNAVAILABLE.clear()
+                    _DB_UNAVAILABLE[ident] = (time.monotonic(), str(exc))
                 raise BinaryConfigError(f"{src}={path}: {exc}") from exc
         verdict = _DB_VERDICT[ident]
     if verdict:

@@ -156,6 +156,21 @@ class Round36WhoisTests(unittest.TestCase):
                 self.assertEqual(len(whois_rdap.load_cache(p)), 50)
             self.assertIn("cannot be locked", err.getvalue())
 
+    def test_in_place_rewrite_proceeds_unlocked_where_flock_is_refused(self):
+        # the read side's rule, mirrored: a filesystem without flock still gets the cache rewritten (with a warning)
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        import fcntl, io, contextlib
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json"); open(p, "w").write('{"old": 1}'); os.chmod(d, 0o555)
+            try:
+                err = io.StringIO()
+                with patch.object(fcntl, "flock", side_effect=OSError(38, "Function not implemented")), contextlib.redirect_stderr(err):
+                    whois_rdap.save_cache(p, {"new": 2})
+                self.assertEqual(json.load(open(p)), {"new": 2}); self.assertIn("cannot be locked", err.getvalue())
+            finally:
+                os.chmod(d, 0o755)
+
     def test_save_cache_writes_through_a_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             target = os.path.join(d, "target.json"); link = os.path.join(d, "link.json")
