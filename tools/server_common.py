@@ -153,13 +153,17 @@ def run_dnsgeeo(
     # (the literal "true"), so an omitted flag was the container-wide setting and a request's
     # explicit false could never win — under DoH, a caller's own --dns without a DoH mapping made
     # the binary exit 2 and the API answer 500. The env is read here with the one boolean rule.
-    if doh is None:
+    # ... but when NEITHER the request nor the environment says anything, no flag: the binary then
+    # takes its own default, including one from its config file, which an explicit false would override.
+    if doh is None and os.environ.get("DNSGEEO_DOH", "").strip():
         doh = env_bool("DNSGEEO_DOH")
-    args += ["--doh=true" if doh else "--doh=false"]
+    if doh is not None:
+        args += ["--doh=true" if doh else "--doh=false"]
 
-    if signals is None:
+    if signals is None and os.environ.get("DNSGEEO_SIGNALS", "").strip():
         signals = env_bool("DNSGEEO_SIGNALS")
-    args += ["--signals=true" if signals else "--signals=false"]
+    if signals is not None:
+        args += ["--signals=true" if signals else "--signals=false"]
 
     city_db = _existing_path(city_db or _default_city_db())
     asn_db = _existing_path(asn_db or _default_asn_db())

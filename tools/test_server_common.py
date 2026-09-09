@@ -93,3 +93,14 @@ class BooleanKnobTests(unittest.TestCase):
                 self.assertIn("--doh=true", args); self.assertIn("--signals=true", args)
         finally:
             os.environ.pop("DNSGEEO_DOH"); os.environ.pop("DNSGEEO_SIGNALS")
+
+    def test_nothing_set_emits_no_flag(self):
+        """Neither the request nor the environment: the binary keeps its own default (its config file included)."""
+        import os
+        from unittest.mock import patch
+        for k in ("DNSGEEO_DOH", "DNSGEEO_SIGNALS"):
+            os.environ.pop(k, None)
+        with patch("tools.server_common._run_binary", return_value=b"[]") as m:
+            server_common.run_dnsgeeo(["example.com"])
+            args = m.call_args.args[0]
+            self.assertFalse([a for a in args if a.startswith("--doh") or a.startswith("--signals")], args)
