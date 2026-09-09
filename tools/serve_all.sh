@@ -329,7 +329,7 @@ PROBE_TIMEOUT=5   # /health/deep answers from bookkeeping on the event loop; it 
 # until it returns, and a probe that is timing out (5 s) plus the stop drain would overrun
 # docker's 10 s stop timeout — the SIGKILL/137 this script exists to avoid
 probe() {
-  python -c "import urllib.request; urllib.request.urlopen('http://$PROBE_HOST:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
+  python -c "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://$PROBE_HOST:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
   PROBE_PID=$!; wait "$PROBE_PID"; rc=$?; PROBE_PID=""; return "$rc"
 }
 PROBE_PID=""
