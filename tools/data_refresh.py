@@ -82,6 +82,7 @@ def download_url(url, dest_path):
     try:
         # a UNIQUE temp (mkstemp, O_EXCL) — replicas share /app/data, and a PID is no
         # distinguisher: each container's PID namespace hands out the same numbers
+        os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)   # a DNSGEEO_*_DB in a not-yet-created subdirectory
         fd, tmp_path = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp",
                                         dir=os.path.dirname(dest_path) or ".")
         req = urllib.request.Request(url, headers={"User-Agent": "dnsgeeo/1.0"})
