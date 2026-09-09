@@ -133,6 +133,19 @@ class Round36WhoisTests(unittest.TestCase):
             finally:
                 os.chmod(d, 0o755)
 
+    def test_load_cache_waits_for_an_in_place_rewrite(self):
+        # the in-place fallback truncates under LOCK_EX; a reader must wait for the whole file, not read a truncated one
+        import fcntl, threading
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json"); whois_rdap.save_cache(p, {str(i): i for i in range(2000)})
+            fd = os.open(p, os.O_RDWR); fcntl.flock(fd, fcntl.LOCK_EX)   # a writer mid-rewrite
+            os.ftruncate(fd, 0)   # the file is empty for as long as the lock is held
+            got = {}
+            t = threading.Thread(target=lambda: got.update(whois_rdap.load_cache(p))); t.start(); t.join(0.5)
+            self.assertTrue(t.is_alive(), "the reader did not wait for the writer's lock")
+            os.write(fd, json.dumps({"a": 1}).encode()); fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            t.join(5); self.assertEqual(got, {"a": 1})
+
     def test_save_cache_writes_through_a_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             target = os.path.join(d, "target.json"); link = os.path.join(d, "link.json")

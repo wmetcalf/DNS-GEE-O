@@ -236,6 +236,10 @@ _DB_VERDICT: Dict[tuple, Optional[str]] = {}   # (key, path, mtime_ns, size) -> 
 _DB_PROBE_LOCK = threading.Lock()
 
 
+class _ProbeUnavailable(Exception):
+    """The probe could not RUN (spawn failure, timeout): not a verdict on the database, never cached — retried next request."""
+
+
 def _probe_db(key: str, path: str) -> Optional[str]:
     """Ask the BINARY whether it can open this database: one resolve of an IP literal (no lookup), everything
     that could fail for another reason flagged off, with the database as the only variable. A mirror of the
@@ -250,10 +254,8 @@ def _probe_db(key: str, path: str) -> Optional[str]:
         args.append(f"{flag}={path}" if k == key else f"{flag}=")   # the environment's value is opened): this database is the only variable
     try:   # the resolve path's own runner: in-flight for /health/deep, its own process group, killed on the timeout, stderr in the log
         _exec_binary(args, os.environ.copy(), timeout=min(30.0, float(resolve_timeout())))
-    except ResolveTimeout as exc:
-        return f"the binary could not be probed with it ({exc})"
-    except OSError as exc:
-        return f"the binary could not be probed with it ({exc})"
+    except (ResolveTimeout, OSError) as exc:
+        raise _ProbeUnavailable(f"the binary could not be probed with it ({exc})") from exc
     except subprocess.CalledProcessError as exc:
         err = _redact((exc.stderr or b"").decode("utf-8", "replace")).strip().splitlines()
         return f"the binary exits on it (rc={exc.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
@@ -279,7 +281,10 @@ def _check_db(key: str, path: str, src: str) -> None:
         if ident not in _DB_VERDICT:
             if len(_DB_VERDICT) >= 64:
                 _DB_VERDICT.clear()
-            _DB_VERDICT[ident] = _probe_db(key, path)
+            try:
+                _DB_VERDICT[ident] = _probe_db(key, path)   # the binary's verdict, either way, is what gets cached
+            except _ProbeUnavailable as exc:   # a probe that could not run says nothing about the file: refuse THIS request, ask again next time
+                raise BinaryConfigError(f"{src}={path}: {exc}") from exc
         verdict = _DB_VERDICT[ident]
     if verdict:
         raise BinaryConfigError(f"{src}={path}: {verdict}")
@@ -418,7 +423,7 @@ def _exec_binary(args: List[str], env: Dict[str, str], timeout: Optional[float] 
             if err:
                 sys.stderr.write("[dnsgeeo] " + _redact(err.decode("utf-8", "replace").rstrip()[-4000:]).replace("\n", "\n[dnsgeeo] ") + "\n")
                 sys.stderr.flush()
-            raise ResolveTimeout(f"dnsgeeo did not finish within {resolve_timeout()}s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
+            raise ResolveTimeout(f"dnsgeeo did not finish within {timeout if timeout is not None else resolve_timeout()}s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, args, output=out, stderr=err)
         return out

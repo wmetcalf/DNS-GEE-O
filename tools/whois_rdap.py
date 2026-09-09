@@ -545,7 +545,9 @@ def load_cache(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out
+            return json.load(handle)   # instead of seeing a truncated file, returning {} and saving ONE entry over the whole cache
     except (OSError, ValueError):
         return {}
 
@@ -564,8 +566,8 @@ def save_cache(path, data):
     except PermissionError:
         # the DIRECTORY refuses a temp file (a root-owned /var/cache with a cache the service user owns): the rename
         # cannot happen, but the file itself can still be rewritten in place — under a lock, so the concurrent
-        # helpers that motivated the rename do not interleave; a reader that lands mid-write sees an unparseable
-        # file for that one read (load_cache returns {}) instead of losing the cache for good
+        # helpers that motivated the rename do not interleave, and load_cache takes the shared lock: a reader that
+        # lands mid-write waits for the whole file instead of reading a truncated one and saving {} + one entry over it
         if not os.path.isfile(path) or not os.access(path, os.W_OK):
             raise
         import fcntl

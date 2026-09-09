@@ -803,12 +803,31 @@ class Round36Tests(unittest.TestCase):
                 self.assertTrue(lol and "--city-db=" in lol[0] and "--asn-db=" in lol[0], lol)
             # the probe reads NO config file (--config /dev/null): a key the request flags (parallel=abc under {"parallel": 4}) is
             # dead text to the request and must be to the probe too — and the verdict cached for the database must not carry it
-            open(conf, "w").write(f"lolfsaas-db={good}\nparallel=abc\n")
-            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), patch.object(server_common, "_DB_VERDICT", {}):
+            home_conf = os.path.join(d, ".config", "dnsgeeo", "dnsgeeo.conf"); os.makedirs(os.path.dirname(home_conf))   # WHERE THE BINARY READS IT ($HOME is d): the file the probe must ignore
+            open(home_conf, "w").write(f"lolfsaas-db={good}\nparallel=abc\n")
+            with patch.object(server_common, "_config_paths", lambda: [home_conf]), patch("tools.server_common._run_binary", return_value=b"[]"), patch.object(server_common, "_DB_VERDICT", {}):
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", "parallel": 4}).status_code, 200)
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)   # the file's parallel= IS parsed by this request
-                open(conf, "w").write(f"lolfsaas-db={good}\n")   # the operator repairs the file: the database's cached verdict was never poisoned
+                open(home_conf, "w").write(f"lolfsaas-db={good}\n")   # the operator repairs the file: the database's cached verdict was never poisoned
                 self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+            # a probe that could not RUN is not a verdict: refused once, asked again next time (never cached)
+            open(conf, "w").write(f"lolfsaas-db={good}\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), patch.object(server_common, "_DB_VERDICT", {}):
+                real_exec = server_common._exec_binary; flaky = {"n": 0}
+                def once(args, env, timeout=None):
+                    flaky["n"] += 1
+                    if flaky["n"] == 1:
+                        raise OSError(11, "Resource temporarily unavailable")   # fork failed this once
+                    return real_exec(args, env, timeout)
+                with patch.object(server_common, "_exec_binary", once):
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+                self.assertEqual(flaky["n"], 2)
+            # the timeout message names the timeout that applied, not the resolve default
+            sleepy = os.path.join(d, "sleepy.sh"); open(sleepy, "w").write("#!/bin/sh\nsleep 5\n"); os.chmod(sleepy, 0o755)
+            with self.assertRaises(server_common.ResolveTimeout) as cm:
+                server_common._exec_binary([sleepy], dict(os.environ), timeout=0.5)
+            self.assertIn("within 0.5s", str(cm.exception))
             # a probe is in flight to /health/deep (the resolve path's own runner), and bounded
             slow = os.path.join(d, "slow.sh"); open(slow, "w").write("#!/bin/sh\nsleep 1\nexit 0\n"); os.chmod(slow, 0o755)
             import threading
