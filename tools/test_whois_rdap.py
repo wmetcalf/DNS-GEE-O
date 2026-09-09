@@ -23,7 +23,7 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(len(whois_rdap.psl_private_info("example.com")), 6)
 
     def test_hostname_shape(self):
-        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example"):
+        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example", "उदाहरण.duckdns.org", "bücher.example", "日本語.jp"):   # IDN with combining marks (Devanagari vowel signs are category Mn/Mc)
             self.assertTrue(whois_rdap.valid_hostname(ok), ok)
         for bad in ("x#y.com", "evil.com/../../x", "a?b=c.com", "user@host.com", "a b.com", "a:53", ""):
             self.assertFalse(whois_rdap.valid_hostname(bad), bad)

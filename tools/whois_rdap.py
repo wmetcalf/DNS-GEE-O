@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -406,14 +407,15 @@ def ddns_providers_by_ns(name_servers):
     return sorted(set(hits))
 
 
-_HOSTNAME_RE = re.compile(r"[\w.-]{1,253}")
-
-
 def valid_hostname(name):
-    """What may reach RDAP, WHOIS and the shared cache key: letters, digits, '-', '_' and dots. The
-    names come from an unauthenticated /resolve; 'x#y.com' or 'evil.com/../x' would otherwise be
-    interpolated into the RDAP URL and the answer cached under the caller's spelling."""
-    return bool(_HOSTNAME_RE.fullmatch(name))
+    """What may reach RDAP, WHOIS and the shared cache key: letters, digits, combining marks (an IDN
+    such as उदाहरण.duckdns.org carries vowel signs that are Unicode MARKS, not word characters — a
+    \\w-only rule refused a valid name), '-', '_' and dots, 1..253 characters. The names come from an
+    unauthenticated /resolve; 'x#y.com' or 'evil.com/../x' would otherwise be interpolated into the
+    RDAP URL and the answer cached under the caller's spelling."""
+    if not name or len(name) > 253:
+        return False
+    return all(c in "._-" or c.isalnum() or unicodedata.category(c).startswith("M") for c in name)
 
 
 def _env_int(name, default):
