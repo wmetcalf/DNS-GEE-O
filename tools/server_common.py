@@ -60,7 +60,9 @@ def default_dns() -> Optional[str]:
     """The resolver(s) a request that names none is sent to: DNSGEEO_DEFAULT_DNS, else the `dns=` of the
     binary's own config file (what the binary would use when no --dns is passed — install.sh writes one),
     else None = the binary's built-in 8.8.8.8/8.8.4.4."""
-    return os.environ.get("DNSGEEO_DEFAULT_DNS", "").strip() or _binary_config("dns") or None
+    # read as the binary reads a --dns (normalize_dns): a default of "," or " , " is a list of NOTHING, not a
+    # resolver that passes the allowlist vacuously and lets the binary fall back to its built-in 8.8.8.8
+    return normalize_dns(os.environ.get("DNSGEEO_DEFAULT_DNS")) or normalize_dns(_binary_config("dns")) or None
 
 
 def effective_dns(requested: Optional[str]) -> Optional[str]:

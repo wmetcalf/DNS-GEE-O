@@ -501,6 +501,19 @@ class Round36Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
 
+    def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
+        with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
+            self.assertIsNone(server_common.default_dns())
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write("dns= , \n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                self.assertIsNone(server_common.default_dns())
+        c = self._client()
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "10.10.0.53:53", "DNSGEEO_DEFAULT_DNS": ","}):
+            with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 200)
+                self.assertNotIn("--dns", rb.call_args.args[0])   # nothing named: the binary's own default, as documented — never "--dns ,"
+
     def test_comma_only_dns_is_the_default_and_guarded(self):
         nd = server_common.normalize_dns
         self.assertIsNone(nd(",")); self.assertIsNone(nd(" , ,")); self.assertEqual(nd(" 9.9.9.9:53 ,, 8.8.8.8:53 "), "9.9.9.9:53,8.8.8.8:53")

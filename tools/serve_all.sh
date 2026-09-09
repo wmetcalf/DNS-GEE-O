@@ -3,7 +3,8 @@ set -eu
 START_TS="$(date +%s)"   # when THIS replica started: a forced refresh a sibling finished after this counts for this start wave
 
 API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
-. "$(dirname "$0")/probe_host.sh"   # shared with docker's healthcheck (tools/healthcheck.sh)
+TOOLS="$(cd "$(dirname "$0")" && pwd)"   # the helpers live beside this script: /app/tools in the image, tools/ in a checkout (README's local run) — never a hardcoded /app
+. "$TOOLS/probe_host.sh"   # shared with docker's healthcheck (tools/healthcheck.sh)
 PROBE_HOST="$(probe_host "$API_HOST")"
 API_PORT="${DNSGEEO_API_PORT:-8080}"
 MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
@@ -234,7 +235,7 @@ locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisi
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
     echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s)…" >&2
   fi
-  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; shift; exec python /app/tools/data_refresh.py "$@"' sweep-then-refresh "$DATA_DIR" "$@" || {
+  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; t="$2"; shift 2; exec python "$t/data_refresh.py" "$@"' sweep-then-refresh "$DATA_DIR" "$TOOLS" "$@" || {
     rc=$?
     if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
@@ -266,8 +267,8 @@ startup_refresh() {  # the initial data_refresh.py run (under the lock); with DN
     force=0; geoip_force=""
   fi
   rc=0
-  if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" python /app/tools/data_refresh.py || rc=$?
-  else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD python /app/tools/data_refresh.py || rc=$?; fi
+  if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" python "$TOOLS/data_refresh.py" || rc=$?
+  else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD python "$TOOLS/data_refresh.py" || rc=$?; fi
   [ "$rc" -eq 0 ] || echo "warning: initial data refresh failed (status $rc); continuing" >&2
   # the marker exists to stop the GeoLite2 burst: a forced run that COMPLETED (0 = whole, 2 = lost lists, 3 = GeoLite2
   # not refreshed) counts for the wave. A GeoLite2 failure is usually deterministic (a bad or expired MaxMind key): forcing
@@ -354,7 +355,7 @@ API_PID=$!
 # The MCP server is optional (DNSGEEO_MCP=0 disables it). If it dies, the REST API stays up:
 # the API is this container's liveness, the MCP is a convenience.
 if [ "$MCP_ENABLED" = "1" ]; then
-  python /app/tools/mcp_server.py --host "$MCP_HOST" --port "$MCP_PORT" &
+  python "$TOOLS/mcp_server.py" --host "$MCP_HOST" --port "$MCP_PORT" &
   MCP_PID=$!
 fi
 
