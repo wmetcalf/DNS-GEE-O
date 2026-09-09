@@ -292,6 +292,27 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(open(dest).read(), "good.example\n")
         srv.shutdown()
 
+    def test_a_cut_close_delimited_body_is_not_published(self):
+        # no Content-Length, not chunked: the peer sends two lines, then STALLS past the budget (and the watchdog's grace)
+        # before sending the rest — the watchdog's cut read as a clean EOF and the fragment replaced the good list as a success
+        import http.server, threading, time
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Connection", "close"); self.end_headers()
+                for pause in (0.0, 0.5, 3.0):
+                    time.sleep(pause)
+                    try: self.wfile.write(b"x.example\n"); self.wfile.flush()
+                    except OSError: return
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}):
+                data_refresh.FAILURES.clear(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest)
+            self.assertFalse(ok); self.assertEqual(open(dest).read(), "good.example\n")
+        srv.shutdown()
+
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
         class H(http.server.BaseHTTPRequestHandler):

@@ -93,7 +93,7 @@ def _load_afraid_public_domains():
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     _AFRAID_PUBLIC_DOMAINS = frozenset(
-                        line.strip().lower() for line in f if line.strip()
+                        _canonical_or_raw(line.strip().lower()) for line in f if line.strip()   # the list carries xn-- entries; the root compared against it is the canonical U-label form
                     )
                 return _AFRAID_PUBLIC_DOMAINS
             except (OSError, UnicodeDecodeError):   # a file that is not UTF-8 is no list, not the end of the whole WHOIS batch
@@ -101,6 +101,14 @@ def _load_afraid_public_domains():
 
     _AFRAID_PUBLIC_DOMAINS = frozenset()
     return _AFRAID_PUBLIC_DOMAINS
+
+
+def _canonical_or_raw(name):
+    """A list entry in the spelling the canonical root is compared against; an entry IDNA refuses stays as it is."""
+    try:
+        return canonical_hostname(name)
+    except ValueError:
+        return name
 
 
 def is_afraid_public_registration(domain):

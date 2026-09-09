@@ -57,6 +57,16 @@ class Round35WhoisTests(unittest.TestCase):
         with patch.object(whois_rdap, "idna", None):   # without the idna package the stdlib codec (IDNA 2003) would answer for faß.de as fass.de: refused instead
             self.assertFalse(whois_rdap.valid_hostname("faß.de")); self.assertTrue(whois_rdap.valid_hostname("Example.com"))
 
+    def test_afraid_list_matches_the_canonical_root(self):
+        # the shipped list carries xn-- entries (15); the root compared against it is the canonical U-label form since 6464b45
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "afraid.txt"); open(p, "w", encoding="utf-8").write("xn--ds-bja.org\nmooo.com\n")
+            with patch.dict(os.environ, {"DNSGEEO_AFRAID_DOMAINS_PATH": p}), patch.object(whois_rdap, "_AFRAID_PUBLIC_DOMAINS", None):
+                self.assertTrue(whois_rdap.is_afraid_public_registration(whois_rdap.canonical_hostname("host.xn--ds-bja.org")))
+                self.assertTrue(whois_rdap.is_afraid_public_registration(whois_rdap.canonical_hostname("host.dés.org")))
+                self.assertTrue(whois_rdap.is_afraid_public_registration("sub.mooo.com"))
+            whois_rdap._AFRAID_PUBLIC_DOMAINS = None
+
     def test_lookups_ask_about_the_idna2008_alabel(self):
         # the stdlib codec (python-whois's own) maps ZWNJ away: نامه‌ای.com became xn--mgba3gch31f.com, the registrar of ANOTHER name
         import types
