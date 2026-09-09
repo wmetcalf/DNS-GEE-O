@@ -299,11 +299,11 @@ if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
     if [ "$(bool_or "${DNSGEEO_SIGNALS:-}" 0 DNSGEEO_SIGNALS)" = "1" ]; then
       SIGNALS_URL="${DNSGEEO_SIGNALS_REDIS:-${DNSGEEO_WHOIS_REDIS_URL:-redis://localhost:6379/0}}"
       # 0 = loaded, 1 = reachable and empty, 2 = cannot ask (unreachable, no client) — an uncaught error would also be 1
-      signals_loaded() { python -c "
-import sys
+      signals_loaded() { SIGNALS_URL="$SIGNALS_URL" python -c "
+import os, sys
 try:
     import redis
-    r = redis.Redis.from_url('$SIGNALS_URL', socket_timeout=3, socket_connect_timeout=3)
+    r = redis.Redis.from_url(os.environ['SIGNALS_URL'], socket_timeout=3, socket_connect_timeout=3)   # via the environment: a password with a quote must not become a SyntaxError (which exits 1 = 'empty')
     loaded = r.exists('signals:last_refresh')
 except Exception:
     sys.exit(2)
