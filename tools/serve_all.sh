@@ -225,6 +225,7 @@ sweep_stale_temps() { find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2
 # is generous — a full refresh on a slow network is a dozen downloads at their own timeouts —
 # and a replica that still times out serves with what the volume has and says so.
 REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
+mkdir -p "$(dirname "$REFRESH_LOCK")" 2>/dev/null || true   # BEFORE any touch of the lock: a data directory that does not exist yet (a relocated DNSGEEO_LOLFSAAS_DB) made the touch fail and every replica fall through to the UNLOCKED branch
 LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py itself exits with
 LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
 locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisition of the lock; args pass through
