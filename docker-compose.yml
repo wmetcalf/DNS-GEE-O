@@ -51,3 +51,5 @@ services:
 
 volumes:
   dnsgeeo-data:
+
+    name: dnsgeeo-data   # the REAL docker volume name (else compose prefixes the project: dnsgeeo_dnsgeeo-data), so the README's migration command and `docker volume` commands name it as written

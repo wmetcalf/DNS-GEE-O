@@ -52,8 +52,8 @@ def dnsgeeo_resolve(
         parallel: Max concurrent lookups (default: 64)
         prefer_ipv6: Include AAAA records (default: true)
         check_malicious: Check against Quad9 threat intel (default: the binary's default, true)
-        city_db: Path to GeoLite2-City.mmdb (optional)
-        asn_db: Path to GeoLite2-ASN.mmdb (optional)
+        city_db: not settable per call (server-configured via DNSGEEO_CITY_DB; a value is rejected)
+        asn_db: not settable per call (server-configured via DNSGEEO_ASN_DB; a value is rejected)
         whois: Enable WHOIS/RDAP lookup (default: the binary's default, true; DNSGEEO_WHOIS_TOOL/DNSGEEO_WHOIS_PYTHON are honoured either way)
         whois_timeout_ms: WHOIS timeout in milliseconds (default: the binary's default, 20000)
         doh: Use DNS over HTTPS for all queries (default: DNSGEEO_DOH when set, else the binary's own default)
@@ -62,6 +62,8 @@ def dnsgeeo_resolve(
     Returns:
         Dictionary with "results" key containing list of enriched domain data
     """
+    if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
+        raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
     results = run_dnsgeeo(
         domains=domains,
         dns=dns,

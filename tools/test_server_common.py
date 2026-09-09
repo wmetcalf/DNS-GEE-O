@@ -149,5 +149,32 @@ class RedactionAndHelperTests(unittest.TestCase):
         self.assertEqual(r.status_code, 500); self.assertNotIn("secret", r.text)
 
 
+class RelayAndOracleTests(unittest.TestCase):
+    def test_stderr_relay_is_redacted(self):
+        """The [dnsgeeo] relay of the binary's stderr to the server log carries no credential."""
+        import io, contextlib, stat
+        d = tempfile.mkdtemp(); fake = os.path.join(d, "fake-dnsgeeo")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho \'signals: invalid redis URL: parse "redis://user:pa/ss@h:6379/0": invalid port ":pa" after host\' >&2\nexit 1\n')
+        os.chmod(fake, stat.S_IRWXU)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(subprocess.CalledProcessError):
+                server_common._run_binary([fake], dict(os.environ))
+        self.assertIn("[dnsgeeo]", err.getvalue()); self.assertNotIn("pa/ss", err.getvalue()); self.assertNotIn(":pa", err.getvalue())
+
+    def test_db_paths_are_not_a_request_oracle(self):
+        from unittest.mock import patch
+        try:
+            from fastapi.testclient import TestClient
+            from tools.api_server import app
+            client = TestClient(app, raise_server_exceptions=False)
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"fastapi test client unavailable: {exc}")
+        with patch("tools.server_common._run_binary", return_value=b"[]"):
+            codes = {p: client.post("/resolve", json={"domains": ["example.com"], "city_db": p}).status_code for p in ("/etc/hostname", "/no/such/file")}
+        self.assertEqual(set(codes.values()), {400}, codes)   # the same answer whether or not the path exists
+
+
 if __name__ == "__main__":
     unittest.main()

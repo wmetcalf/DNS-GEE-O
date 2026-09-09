@@ -69,6 +69,10 @@ async def health_deep(response: Response) -> Dict[str, Any]:
 
 @app.post("/resolve")
 def resolve(req: ResolveRequest) -> Dict[str, Any]:
+    if req.city_db or req.asn_db:
+        # server-configured only (DNSGEEO_CITY_DB / DNSGEEO_ASN_DB): a caller-supplied path was a
+        # filesystem-existence oracle (an existing file -> the binary's DB error -> 500; a missing one -> 200)
+        raise HTTPException(status_code=400, detail="city_db/asn_db are server-configured; they cannot be set per request")
     try:
         results = run_dnsgeeo(
             domains=req.domains,
