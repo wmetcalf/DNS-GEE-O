@@ -823,6 +823,18 @@ class Round36Tests(unittest.TestCase):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
                 self.assertEqual(flaky["n"], 2)
+            # a probe KILLED by a signal (the OOM killer) judged nothing either: refused once, probed again next time
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), patch.object(server_common, "_DB_VERDICT", {}), patch.object(server_common, "_DB_UNAVAILABLE", {}):
+                killed = {"n": 0}
+                def oom(args, env, timeout=None):
+                    killed["n"] += 1
+                    if killed["n"] == 1:
+                        raise subprocess.CalledProcessError(-9, args, output=b"", stderr=b"")
+                    return real_exec(args, env, timeout)
+                with patch.object(server_common, "_exec_binary", oom):
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+                self.assertEqual(killed["n"], 2)
             # ... but a failure to run is remembered briefly: N requests behind a wedged binary cost ONE probe per window, not N x 30 s in turn
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), \
                  patch.object(server_common, "_DB_VERDICT", {}), patch.object(server_common, "_DB_UNAVAILABLE", {}):

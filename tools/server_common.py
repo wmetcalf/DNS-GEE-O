@@ -267,6 +267,8 @@ def _probe_db(key: str, path: str) -> Optional[str]:
     except OSError as exc:
         raise _ProbeUnavailable(f"the binary could not be probed with it ({exc})", memo=False) from exc
     except subprocess.CalledProcessError as exc:
+        if exc.returncode < 0:   # killed by a signal (the OOM killer, a stop): not the binary's verdict on the file — never cached
+            raise _ProbeUnavailable(f"the probe was killed by signal {-exc.returncode} before it could judge it", memo=False) from exc
         err = _redact((exc.stderr or b"").decode("utf-8", "replace")).strip().splitlines()
         return f"the binary exits on it (rc={exc.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
     return None
