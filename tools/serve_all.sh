@@ -41,6 +41,16 @@ CLEANED=""
 # and a bare kill of the top would leave python to be SIGKILLed by the kernel with its
 # half-written temp on the volume. kill_tree walks /proc for descendants (deepest first) so
 # every process gets the TERM its handlers were written for.
+descendants() {  # $1 pid -> prints every descendant pid, deepest first (same /proc walk as kill_tree)
+  [ -n "$1" ] || return 0
+  if [ -d /proc/1 ]; then
+    for c in /proc/[0-9]*; do
+      st=""; { IFS= read -r st < "$c/stat"; } 2>/dev/null || continue
+      st="${st##*) }"; set -- "$1" $st; cp="$3"; set -- "$1"
+      [ "$cp" = "$1" ] && { descendants "${c#/proc/}"; echo "${c#/proc/}"; }
+    done
+  fi
+}
 kill_tree() {  # $1 pid
   [ -n "$1" ] || return 0
   if [ -d /proc/1 ]; then
@@ -75,7 +85,8 @@ on_signal() {
   STOPPING=1
   if [ -n "$API_PID" ]; then
     kill "$API_PID" 2>/dev/null || true
-    for p in "$MCP_PID" "$REFRESH_PID" "$INIT_PID" "$INIT_BG_PID" "${PROBE_PID:-}"; do kill_tree "$p"; done
+    [ -n "$MCP_PID" ] && kill "$MCP_PID" 2>/dev/null || true   # plain TERM like the API: it drains its own children; cleanup tree-kills what remains
+    for p in "$REFRESH_PID" "$INIT_PID" "$INIT_BG_PID" "${PROBE_PID:-}"; do kill_tree "$p"; done
   else
     cleanup; exit 0
   fi
@@ -105,7 +116,7 @@ seed_db() {
   tmp="$(mktemp --suffix=.tmp "$2.XXXXXX")" || { echo "warning: could not create a temp file next to $2" >&2; return 0; }
   # plain cp, NOT cp -p: -p would stamp the temp with the seed's (old) mtime and the startup
   # *.tmp sweep — "older than an hour" — would delete a sibling replica's copy in flight
-  if cp "$GEOIP_SEED_DIR/$1" "$tmp" && mv -f "$tmp" "$2"; then
+  if cp "$GEOIP_SEED_DIR/$1" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$2"; then   # mktemp made it 0600
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
   else
     rm -f "$tmp"
@@ -151,7 +162,7 @@ sync_image_data() {
     fi
     # atomic: another replica's API may be reading the file this replaces
     t="$(mktemp --suffix=.tmp "$dst.XXXXXX")" || continue
-    if cp "$src" "$t" && mv -f "$t" "$dst"; then   # plain cp: the temp must carry mtime=now (see seed_db)
+    if cp "$src" "$t" && chmod 0644 "$t" && mv -f "$t" "$dst"; then   # plain cp (mtime=now, see seed_db); 0644 (mktemp made it 0600)
       record_image_hash "$n" "$new"
       echo "synced $n from the image" >&2
     else
@@ -161,7 +172,7 @@ sync_image_data() {
 }
 record_image_hash() {  # $1 name, $2 sha256 — rewrite the manifest atomically (mktemp, never a fixed name)
   t="$(mktemp --suffix=.tmp "$manifest.XXXXXX")" || return 0
-  { awk -v n="$1" 'substr($0, index($0, " ") + 1) != n' "$manifest"; echo "$2 $1"; } > "$t" && mv -f "$t" "$manifest" || rm -f "$t"
+  { awk -v n="$1" 'substr($0, index($0, " ") + 1) != n' "$manifest"; echo "$2 $1"; } > "$t" && chmod 0644 "$t" && mv -f "$t" "$manifest" || rm -f "$t"
 }
 # under the refresh lock (defined below): four replicas start together on one volume
 with_refresh_lock() {  # $1 max wait seconds, then the command
@@ -186,7 +197,7 @@ REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
 LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
 locked_refresh() {  # runs data_refresh.py under the lock; args pass through
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
-    echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s, the API binds afterwards)…" >&2
+    echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s)…" >&2
   fi
   with_refresh_lock "$LOCK_WAIT" python /app/tools/data_refresh.py "$@" || {
     rc=$?
@@ -259,6 +270,7 @@ if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   (
     while true; do
       sleep "$REFRESH_SECONDS"
+      ( flock -w 600 9 && sweep_stale_temps ) 9>>"$REFRESH_LOCK" 2>/dev/null || true   # reclaim a crashed writer's temp between starts
       locked_refresh 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
     done
   ) &
@@ -325,13 +337,18 @@ if [ -n "$STOPPING" ]; then
   # 6 s by default: the drain loop PLUS the post-kill second, the wait and the teardown must all
   # fit inside docker's own 10 s stop timeout, which is what a plain `docker run` gets (measured:
   # an 8 s loop landed at 9.2-10.0 s end to end — no margin). The composes set stop_grace_period
-  # 30s AND DNSGEEO_STOP_GRACE_S=25 together; raise both, never one, when running the image elsewhere.
+  # 30s AND DNSGEEO_STOP_GRACE_S=20 together; raise both, never one, when running the image elsewhere.
   STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-6}" 6 DNSGEEO_STOP_GRACE_S)"
   i=0
   while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
   if kill -0 "$API_PID" 2>/dev/null; then
     echo "stop: API still draining after ${STOP_GRACE}s; ending it" >&2
-    kill_tree "$API_PID"; sleep 1; kill -9 "$API_PID" 2>/dev/null || true
+    # uvicorn FIRST (its connections drop, which nginx retries on another upstream; a binary
+    # killed under a live request would be answered as a 500 that nginx does not retry), then
+    # whatever the tree still holds
+    kids="$(descendants "$API_PID")"   # collected FIRST: once uvicorn is gone its children are reparented to init and no walk finds them
+    kill -9 "$API_PID" 2>/dev/null || true; sleep 1
+    for k in $kids; do kill "$k" 2>/dev/null || true; done
   fi
 fi
 wait "$API_PID"

@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import time
 import threading
 import signal
@@ -66,6 +67,9 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
         proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
             out, err = proc.communicate(timeout=resolve_timeout())
+            if err:   # the binary's (and its whois helper's) diagnostics used to reach the server log via an inherited stderr: keep that
+                sys.stderr.write("[dnsgeeo] " + err.decode("utf-8", "replace").rstrip()[-4000:].replace("\n", "\n[dnsgeeo] ") + "\n")
+                sys.stderr.flush()
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
