@@ -47,6 +47,17 @@ class Round35ScrapeTests(unittest.TestCase):
             domains, complete = scr.scrape_all(delay=0)
         self.assertEqual(domains, ["a.com", "b.com"]); self.assertTrue(complete)
 
+    def test_zero_tolerance_accepts_an_unchanged_size(self):
+        # --max-shrink-pct 0 means "no shrink allowed": a same-size refresh (0.0% shrink) is no shrink and must be written
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "afraid.txt"); open(out, "w").write("".join(f"d{i}.com\n" for i in range(2000)))   # above the 1000-domain floor
+            same = [f"d{i}.com" for i in range(1999)] + ["x.com"]   # one registration replaced: the same size
+            with patch.object(scr, "scrape_all", lambda **k: (same, True)), patch.object(sys, "argv", ["scr", "-o", out, "--max-shrink-pct", "0"]):
+                self.assertEqual(scr.main(), 0)
+            self.assertIn("x.com", open(out).read())
+            with patch.object(scr, "scrape_all", lambda **k: (same[:1999], True)), patch.object(sys, "argv", ["scr", "-o", out, "--max-shrink-pct", "0"]):
+                self.assertEqual(scr.main(), 1)   # any real shrink is still refused under 0
+
     def test_main_refuses_a_truncated_list_and_the_exact_shrink_bound(self):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "afraid.txt"); open(out, "w").write("".join(f"d{i}.com\n" for i in range(2000)))

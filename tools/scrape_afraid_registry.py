@@ -231,7 +231,8 @@ def main():
             existing_count = sum(1 for line in f if line.strip())
         if existing_count > 0:
             shrink_pct = (1 - len(domains) / existing_count) * 100
-            if shrink_pct >= args.max_shrink_pct:   # "max allowed shrink is N%" reads as inclusive: exactly N% is refused too
+            if shrink_pct >= args.max_shrink_pct and shrink_pct > 0:   # "max allowed shrink is N%" reads as inclusive: exactly N% is refused too — but
+                # an UNCHANGED size is no shrink at all, whatever the tolerance (--max-shrink-pct 0 refused every same-size refresh)
                 print(
                     f"ERROR: New list ({len(domains)}) is {shrink_pct:.1f}% smaller than "
                     f"existing ({existing_count}). Max allowed shrink is {args.max_shrink_pct}%. "

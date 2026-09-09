@@ -155,6 +155,9 @@ seed_db() {
   # plain cp, NOT cp -p: -p would stamp the temp with the seed's (old) mtime and the startup
   # *.tmp sweep — "older than an hour" — would delete a sibling replica's copy in flight
   if cp "$GEOIP_SEED_DIR/$1" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$2"; then   # mktemp made it 0600
+    # the DESTINATION carries the seed's own mtime (the temp never did): geoip_fetch ages a database by its mtime, and a
+    # copy stamped "now" made a week-old seed look fresh for DNSGEEO_GEOIP_REFRESH_HOURS — stale data served, download skipped
+    touch -r "$GEOIP_SEED_DIR/$1" "$2" 2>/dev/null || true
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
     [ -n "$manifest" ] && record_image_hash "$n" "$new"
   else
