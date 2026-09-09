@@ -520,7 +520,7 @@ class Round36Tests(unittest.TestCase):
         for empty in ([","], [",,"], [" , "], ["", ","]):
             with self.assertRaises(server_common.EmptyBatch):
                 nd(empty)
-        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"]):   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
+        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"]):   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
             with self.assertRaises(server_common.BadDomain):
                 nd(bad)
         with self.assertRaises(ValueError):   # 5000 NAMES, not 5000 entries: one entry of 6000 names is over
@@ -530,6 +530,8 @@ class Round36Tests(unittest.TestCase):
             self.assertEqual(c.post("/resolve", json={"domains": [","]}).status_code, 400)
             self.assertEqual(c.post("/resolve", json={"domains": ["-evil.com"]}).status_code, 400)
             self.assertEqual(c.post("/resolve", json={"domains": ["a\x00.com"]}).status_code, 400)
+            r = c.post("/resolve", content=b'{"domains": ["\\ud800a.com"]}', headers={"content-type": "application/json"})
+            self.assertEqual(r.status_code, 400); self.assertNotIn("codec", r.text)   # a lone surrogate is the caller's error, not a 413 naming a codec
             rb.assert_not_called()
             self.assertEqual(c.post("/resolve", json={"domains": ["a.com, b.com"]}).status_code, 200)
             args = rb.call_args.args[0]; self.assertEqual(args[args.index("--list") + 1], "a.com,b.com")

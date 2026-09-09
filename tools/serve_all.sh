@@ -323,17 +323,22 @@ except Exception:
     sys.exit(2)
 sys.exit(0 if loaded else 1)" 2>/dev/null; }
       UNREACHABLE_WAIT="$(num_or "${DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S:-60}" 60 DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S)"   # validated like every numeric knob: a typo must not turn the wait off
-      waited=0; said=""; unreachable=0
+      # WALL-CLOCK budgets (a probe against a hung redis costs its 3 s timeout per turn, which a +5 counter
+      # never saw: 60 s of budget ran ~93 s), and every blocking command BACKGROUNDED so the TERM trap runs
+      # at once (a foreground probe deferred a stop by up to 3 s, a foreground sleep by 5)
+      t_gate="$(date +%s)"; t_unreach=""; said=""
       while :; do
-        signals_loaded && rc=0 || rc=$?   # (set -e: the status must be captured in a list)
+        signals_loaded & wait $! && rc=0 || rc=$?   # (set -e: the status must be captured in a list; wait's status is the probe's)
         [ "$rc" -eq 0 ] && break          # loaded
+        now="$(date +%s)"
         if [ "$rc" -ne 1 ]; then          # cannot ask (unreachable, no client): redis is usually still starting on the same `up` — give it a bounded moment, then bind rather than guess
-          unreachable=$((unreachable + 5)); [ "$unreachable" -lt "$UNREACHABLE_WAIT" ] || { echo "warning: redis could not be asked for ${unreachable}s; binding the API without waiting for a signal load" >&2; break; }
-        else unreachable=0; fi
+          [ -n "$t_unreach" ] || t_unreach="$now"
+          [ $((now - t_unreach)) -lt "$UNREACHABLE_WAIT" ] || { echo "warning: redis could not be asked for $((now - t_unreach))s; binding the API without waiting for a signal load" >&2; break; }
+        else t_unreach=""; fi
         [ -n "$said" ] || { echo "waiting for the first signal load (redis holds no signal sets yet; up to ${LOCK_WAIT}s) before binding the API" >&2; said=1; }
         kill -0 "$INIT_BG_PID" 2>/dev/null || break   # the queued work ended (or was killed): nothing more will load it now
-        [ "$waited" -lt "$LOCK_WAIT" ] || { echo "warning: no signal load after ${LOCK_WAIT}s; binding the API with empty signal sets" >&2; break; }
-        sleep 5 & wait $! || true; waited=$((waited + 5))   # BACKGROUND: a foreground sleep defers the TERM trap (a stop during this wait took 5 s to land)
+        [ $((now - t_gate)) -lt "$LOCK_WAIT" ] || { echo "warning: no signal load after $((now - t_gate))s; binding the API with empty signal sets" >&2; break; }
+        sleep 5 & wait $! || true
       done
     fi
   fi

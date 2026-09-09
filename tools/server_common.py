@@ -81,15 +81,17 @@ class BadDomain(ValueError):
     """An entry that is not a domain name: the caller's error (400 on REST), never the binary's."""
 
 
-_DOMAIN_RE = re.compile(r"[^\s\x00-\x1f/]+")   # argv-safe shape only (no NUL/control/space/slash; a leading '-' is refused below); IDN U-labels pass; the size bounds are check_batch's, the WHOIS helper answers a non-hostname by name
+_DOMAIN_RE = re.compile(r"[^\s\x00-\x1f\x7f/\ud800-\udfff]+")   # argv-safe shape only (no NUL/control/DEL/space/slash, no lone surrogate — unencodable, it made the byte bound a 413 naming a codec); a leading '-' is refused below; IDN U-labels and odd labels pass, the size bounds are check_batch's and the WHOIS helper answers a non-hostname by name
 
 
 def normalize_domains(domains) -> list:
     """The names AS THE BINARY WILL READ THEM: the list becomes one comma-joined --list argument that the
     binary splits on commas, trims and drops blanks — so validate the split names, not the entries.
     `[","]` and `[" , "]` are empty (EmptyBatch); one entry holding 12,000 comma-separated names is 12,000
-    names against MAX_DOMAINS; a name that is not a hostname (a leading '-' aborts the WHOIS helper's
-    argparse for the whole batch, a NUL byte makes Popen refuse the argv, '*', '/', spaces) is BadDomain."""
+    names against MAX_DOMAINS; a token that is not argv-safe (a leading '-' aborts the WHOIS helper's
+    argparse for the whole batch; a NUL or control byte, a lone surrogate, a space or a '/' — what Popen
+    or the joined --list cannot carry) is BadDomain. Hostname GRAMMAR is not judged here: '*', odd labels
+    and IDN pass to the binary, and the WHOIS helper answers a non-hostname by name."""
     if not domains:
         raise EmptyBatch("domains list is empty")
     names = []
