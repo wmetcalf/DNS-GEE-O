@@ -580,6 +580,11 @@ class Round36Tests(unittest.TestCase):
         with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "internal-dns.corp.example:53", "DNSGEEO_DEFAULT_DNS": "internal-dns.corp.example:53", "DNSGEEO_DOH": "false"}):   # pinned: unset, the HOST's dnsgeeo.conf would decide
             r = c.post("/resolve", json={"domains": ["example.com"], "doh": True})
         self.assertEqual(r.status_code, 400); self.assertNotIn("internal-dns", r.text)   # the SERVER's resolver never reaches the body
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "10.0.0.53:53", "DNSGEEO_DEFAULT_DNS": "internal-dns.corp.example:53"}):   # the default OFF the allowlist: the upgrade risk
+            with self.assertLogs("dnsgeeo.api", level="ERROR") as logs:
+                r = c.post("/resolve", json={"domains": ["example.com"], "doh": False})   # a caller naming doh used to get a 400 blaming the doh, with no log line
+        self.assertEqual(r.status_code, 500); self.assertIn("default resolver", r.json()["detail"]); self.assertNotIn("doh=", r.json()["detail"])
+        self.assertTrue(any("DNSGEEO_DEFAULT_DNS is unusable" in m for m in logs.output))
         try:
             from tools import mcp_server
         except Exception as exc:  # noqa: BLE001

@@ -139,7 +139,15 @@ def dnsgeeo_resolve(
         raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None
     if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under the doh this call runs with
         try:
-            check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), doh)
+            check_dns_allowed(effective_dns(None))
+        except BinaryConfigError as exc:
+            _log.error("%s", exc)
+            raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None
+        except ValueError as exc:   # an OFF-ALLOWLIST default is the server's fault whatever doh the caller chose: logged by name, never blamed on the caller's doh
+            _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
+            raise ValueError("server misconfigured: the default resolver is not usable (see the server log)") from None
+        try:
+            check_doh_compatible(effective_dns(None), doh)
         except BinaryConfigError as exc:
             _log.error("%s", exc)
             raise ValueError("server misconfigured: the binary's configuration is invalid (see the server log)") from None

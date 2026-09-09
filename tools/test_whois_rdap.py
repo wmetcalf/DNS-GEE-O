@@ -55,7 +55,9 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertTrue(whois_rdap.valid_hostname("\u034f" * 250 + "muenchen.de"))   # 261 characters of caller spelling, 11 on the wire: the bound is the A-label's, not the spelling's
         self.assertTrue(whois_rdap.valid_hostname("xn--mnchen-3ya.de"))
         long_u = ".".join(["日本語"] * 17) + ".jp"   # 70 characters as U-labels, 257 as A-labels: DNS carries the latter
-        self.assertFalse(whois_rdap.valid_hostname(long_u)); self.assertFalse(whois_rdap.valid_hostname(whois_rdap._alabel(".".join(["日本語"] * 16) + ".jp") + "x" * 0) if len(whois_rdap._alabel(".".join(["日本語"] * 16) + ".jp")) > 253 else False)
+        self.assertFalse(whois_rdap.valid_hostname(long_u))
+        sixteen = ".".join(["日本語"] * 16) + ".jp"; self.assertLessEqual(len(whois_rdap._alabel(sixteen)), 253)
+        self.assertTrue(whois_rdap.valid_hostname(sixteen)); self.assertTrue(whois_rdap.valid_hostname(whois_rdap._alabel(sixteen)))   # the accept side, in both spellings
         with tempfile.TemporaryDirectory() as d:   # ONE cache key for the two spellings: the second run is a hit, one WHOIS query in all
             cache = os.path.join(d, "c.json"); fake_whois = types.SimpleNamespace(creation_date=None, expiration_date=None, updated_date=None, registrar="R", name_servers=None, emails=None, org=None, address=None, city=None, state=None, country=None, zipcode=None, dnssec=None, status=None, registrant_postal_code=None)
             asked = []
