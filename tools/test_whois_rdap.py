@@ -25,7 +25,7 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(len(whois_rdap.psl_private_info("example.com")), 6)
 
     def test_hostname_shape(self):
-        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example", "उदाहरण.duckdns.org", "bücher.example", "日本語.jp", "نامه\u200cای.duckdns.org", "क्\u200dष.example", "col·legi.cat", "ノ・ハ.jp"):   # IDN with combining marks (Devanagari vowel signs are category Mn/Mc), the CONTEXTJ joiners (category Cf) and CONTEXTO marks
+        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example", "उदाहरण.duckdns.org", "bücher.example", "日本語.jp", "نامه\u200cای.duckdns.org", "क्\u200dष.example", "col·legi.cat", "ノ・ハ.jp", "Bücher.Example", "ＥＸＡＭＰＬＥ.com"):   # IDN with combining marks (Devanagari vowel signs are category Mn/Mc), the CONTEXTJ joiners (category Cf) and CONTEXTO marks
             self.assertTrue(whois_rdap.valid_hostname(ok), ok)
         for bad in ("x#y.com", "evil.com/../../x", "a?b=c.com", "user@host.com", "a b.com", "a:53", "", "ab\u200ccd.com", "co·mo.com"):   # a joiner or a middle dot OUT of context (col·lab is IN context: the dot sits between two l) is what IDNA refuses
             self.assertFalse(whois_rdap.valid_hostname(bad), bad)
@@ -49,6 +49,7 @@ class Round35WhoisTests(unittest.TestCase):
             url, _ = whois_rdap.rdap_lookup(name, 5)
         self.assertEqual(url, "https://rdap.org/domain/xn--mgba3gch31f060k.com")
         self.assertEqual(whois_rdap._alabel("col·legi.cat"), "xn--collegi-xma.cat")
+        self.assertEqual(whois_rdap._alabel("Bücher.Example"), "xn--bcher-kva.example")   # UTS 46 case mapping: plain IDNA 2008 refused the capital
         self.assertEqual(whois_rdap._alabel("example.com"), "example.com")
 
     def test_rdap_url_is_encoded(self):

@@ -450,7 +450,7 @@ def _alabel(name):
             raise ValueError("the idna package is not installed: a name with a contextual codepoint cannot be encoded faithfully")
         return name.encode("idna").decode("ascii")   # no context codepoint: the two codecs agree
     try:
-        return idna.encode(name).decode("ascii")
+        return idna.encode(name, uts46=True).decode("ascii")   # UTS 46 maps case and width first: plain IDNA 2008 refuses an uppercase Ü outright (Bücher.example); the joiners survive (non-transitional)
     except (idna.IDNAError, UnicodeError) as exc:
         raise ValueError(f"not an IDNA 2008 name: {exc}") from None
 
