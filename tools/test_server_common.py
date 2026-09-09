@@ -64,8 +64,6 @@ class RunBinaryTests(unittest.TestCase):
             server_common._run_binary(["/bin/sh", "-c", "exit 3"], os.environ.copy())
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BooleanKnobTests(unittest.TestCase):
@@ -104,3 +102,7 @@ class BooleanKnobTests(unittest.TestCase):
             server_common.run_dnsgeeo(["example.com"])
             args = m.call_args.args[0]
             self.assertFalse([a for a in args if a.startswith("--doh") or a.startswith("--signals")], args)
+
+
+if __name__ == "__main__":
+    unittest.main()

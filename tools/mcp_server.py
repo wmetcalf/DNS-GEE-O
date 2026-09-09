@@ -47,17 +47,17 @@ def dnsgeeo_resolve(
 
     Args:
         domains: List of domain names or IP addresses to resolve
-        dns: Comma-separated DNS servers (default: "1.1.1.1:53,8.8.8.8:53")
+        dns: Comma-separated DNS servers (default: "8.8.8.8:53,8.8.4.4:53"; under DoH only servers with a known DoH endpoint — 8.8.8.8, 8.8.4.4, 9.9.9.9 — are accepted)
         timeout_ms: Per-host timeout in milliseconds (default: 2000)
         parallel: Max concurrent lookups (default: 64)
         prefer_ipv6: Include AAAA records (default: true)
-        check_malicious: Check against Quad9 threat intel (default: false)
+        check_malicious: Check against Quad9 threat intel (default: the binary's default, true)
         city_db: Path to GeoLite2-City.mmdb (optional)
         asn_db: Path to GeoLite2-ASN.mmdb (optional)
-        whois: Enable WHOIS/RDAP lookup (default: false)
+        whois: Enable WHOIS/RDAP lookup (default: the binary's default, true; DNSGEEO_WHOIS_TOOL/DNSGEEO_WHOIS_PYTHON are honoured either way)
         whois_timeout_ms: WHOIS timeout in milliseconds (default: 3000)
-        doh: Use DNS over HTTPS for all queries (default: false, or DNSGEEO_DOH env var)
-        signals: Enable Redis-backed domain signal lookups (default: false, or DNSGEEO_SIGNALS env var)
+        doh: Use DNS over HTTPS for all queries (default: DNSGEEO_DOH when set, else the binary's own default)
+        signals: Enable Redis-backed domain signal lookups (default: DNSGEEO_SIGNALS when set, else the binary's own default)
 
     Returns:
         Dictionary with "results" key containing list of enriched domain data

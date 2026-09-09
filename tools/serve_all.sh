@@ -269,9 +269,11 @@ startup_refresh() {  # the initial data_refresh.py run (under the lock); with DN
   if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" python /app/tools/data_refresh.py || rc=$?
   else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD python /app/tools/data_refresh.py || rc=$?; fi
   [ "$rc" -eq 0 ] || echo "warning: initial data refresh failed (status $rc); continuing" >&2
-  # the marker exists to stop the GeoLite2 burst: a forced run counts for the wave unless GeoLite2 itself was NOT refreshed
-  # (exit 3). Lost lists (exit 2) do not withhold it — the siblings' ORDINARY refresh fetches whatever is missing anyway.
-  if [ "$rc" -ne 3 ] && { [ "$force" = "1" ] || [ -n "$geoip_force" ]; }; then touch "$marker" 2>/dev/null; fi
+  # the marker exists to stop the GeoLite2 burst: a forced run that COMPLETED (0 = whole, 2 = lost lists, 3 = GeoLite2
+  # not refreshed) counts for the wave. A GeoLite2 failure is usually deterministic (a bad or expired MaxMind key): forcing
+  # again from every sibling would repeat it, and a MISSING database is fetched by the siblings' ordinary refresh anyway.
+  # Only a run that did not complete (killed, crashed) leaves no marker.
+  case "$rc" in 0|2|3) if [ "$force" = "1" ] || [ -n "$geoip_force" ]; then touch "$marker" 2>/dev/null; fi ;; esac
   return 0
 }
 startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); runs under the lock; rc 75 = lock not obtained

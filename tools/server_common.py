@@ -1,11 +1,20 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import threading
 import signal
 from typing import Any, Dict, List, Optional
+
+
+_CRED = re.compile(r"://[^/@\s]+@")   # user:password@ in any URL the binary may quote back (go-redis quotes the whole URL on a parse error)
+
+
+def _redact(text: str) -> str:
+    """The binary's stderr is surfaced to callers: strip URL credentials before it leaves this process."""
+    return _CRED.sub("://<redacted>@", text)
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -178,12 +187,17 @@ def run_dnsgeeo(
 
     if whois is True:
         args += ["--whois"]
-        args += ["--whois-tool", whois_tool or _default_whois_tool()]
-        args += ["--whois-python", whois_python or _default_whois_python()]
-        if whois_timeout_ms is not None:
-            args += ["--whois-timeout-ms", str(whois_timeout_ms)]
     elif whois is False:
         args += ["--whois=false"]
+    if whois is not False:   # the binary's own default is whois ON: the helper's configured paths (DNSGEEO_WHOIS_TOOL/PYTHON) must reach it on the default path too, not only when a request says whois=true
+        tool = whois_tool or _default_whois_tool()
+        if tool:
+            args += ["--whois-tool", tool]
+        py = whois_python or _default_whois_python()
+        if py:
+            args += ["--whois-python", py]
+        if whois_timeout_ms is not None:
+            args += ["--whois-timeout-ms", str(whois_timeout_ms)]
 
     env = os.environ.copy()
     if whois_cache_path:
@@ -197,7 +211,7 @@ def run_dnsgeeo(
         output = _run_binary(args, env)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
-        raise RuntimeError(f"dnsgeeo failed: {stderr.strip() or exc}") from exc
+        raise RuntimeError(f"dnsgeeo failed: {_redact(stderr.strip() or str(exc))}") from exc
 
     try:
         return json.loads(output.decode("utf-8"))
@@ -225,7 +239,7 @@ def run_dnsgeeo_psl_private_list(
         output = _run_binary(args, os.environ.copy())
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
-        raise RuntimeError(f"dnsgeeo failed: {stderr.strip() or exc}") from exc
+        raise RuntimeError(f"dnsgeeo failed: {_redact(stderr.strip() or str(exc))}") from exc
 
     try:
         return json.loads(output.decode("utf-8"))

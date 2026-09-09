@@ -1,7 +1,11 @@
 import os
 from typing import Any, Dict, List, Optional
 
+import logging
+
 from fastapi import FastAPI, HTTPException, Response
+
+_log = logging.getLogger("dnsgeeo.api")
 from pydantic import BaseModel, Field
 
 try:
@@ -83,7 +87,8 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
     except ResolveTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _log.error("resolve failed: %s", exc)   # the detail (the binary's stderr) stays in the server log: it can name internal hosts
+        raise HTTPException(status_code=500, detail="dnsgeeo failed; see the server log") from exc
 
     return {"results": results}
 
@@ -95,7 +100,8 @@ def psl_private_list() -> Dict[str, Any]:
     except ResolveTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _log.error("psl-private-list failed: %s", exc)
+        raise HTTPException(status_code=500, detail="dnsgeeo failed; see the server log") from exc
     return {"results": entries}
 
 

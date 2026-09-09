@@ -497,6 +497,7 @@ def refresh_geoip(refresh_hours):
 
 
 def main():
+    FAILURES.clear()   # run state, not process state: the import entry point may call main() more than once
     raw = os.environ.get("DNSGEEO_DATA_REFRESH_HOURS", "").strip()
     try:
         refresh_hours = int(raw) if raw else 24
