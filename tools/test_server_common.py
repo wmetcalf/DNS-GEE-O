@@ -819,10 +819,24 @@ class Round36Tests(unittest.TestCase):
                     if flaky["n"] == 1:
                         raise OSError(11, "Resource temporarily unavailable")   # fork failed this once
                     return real_exec(args, env, timeout)
-                with patch.object(server_common, "_exec_binary", once):
+                with patch.object(server_common, "_exec_binary", once), patch.object(server_common, "_DB_UNAVAILABLE", {}), patch.object(server_common, "_DB_UNAVAILABLE_S", 0.0):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
                 self.assertEqual(flaky["n"], 2)
+            # ... but a failure to run is remembered briefly: N requests behind a wedged binary cost ONE probe per window, not N x 30 s in turn
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), \
+                 patch.object(server_common, "_DB_VERDICT", {}), patch.object(server_common, "_DB_UNAVAILABLE", {}):
+                calls = {"n": 0}
+                def wedged(args, env, timeout=None):
+                    calls["n"] += 1; raise server_common.ResolveTimeout("dnsgeeo did not finish within 30.0s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
+                with patch.object(server_common, "_exec_binary", wedged):
+                    for _ in range(4):
+                        r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500)
+                self.assertEqual(calls["n"], 1)   # three refusals from the memo
+                self.assertNotIn("fewer domains", server_common._DB_UNAVAILABLE[next(iter(server_common._DB_UNAVAILABLE))][1])   # the probe's own words, not the resolve's remedies
+                with patch.object(server_common, "_DB_UNAVAILABLE_S", 0.0), patch.object(server_common, "_exec_binary", wedged):
+                    c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"})
+                self.assertEqual(calls["n"], 2)   # the window over: probed again
             # the timeout message names the timeout that applied, not the resolve default
             sleepy = os.path.join(d, "sleepy.sh"); open(sleepy, "w").write("#!/bin/sh\nsleep 5\n"); os.chmod(sleepy, 0o755)
             with self.assertRaises(server_common.ResolveTimeout) as cm:

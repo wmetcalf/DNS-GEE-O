@@ -146,6 +146,16 @@ class Round36WhoisTests(unittest.TestCase):
             os.write(fd, json.dumps({"a": 1}).encode()); fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
             t.join(5); self.assertEqual(got, {"a": 1})
 
+    def test_load_cache_reads_unlocked_where_flock_is_refused(self):
+        # a filesystem without flock: the cache is read (with a warning), never reported empty and then overwritten with one entry
+        import fcntl, io, contextlib
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json"); whois_rdap.save_cache(p, {str(i): i for i in range(50)})
+            err = io.StringIO()
+            with patch.object(fcntl, "flock", side_effect=OSError(38, "Function not implemented")), contextlib.redirect_stderr(err):
+                self.assertEqual(len(whois_rdap.load_cache(p)), 50)
+            self.assertIn("cannot be locked", err.getvalue())
+
     def test_save_cache_writes_through_a_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             target = os.path.join(d, "target.json"); link = os.path.join(d, "link.json")

@@ -546,7 +546,10 @@ def load_cache(path):
     try:
         with open(path, "r", encoding="utf-8") as handle:
             import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out
+            except OSError as exc:   # a filesystem without flock (some NFS/FUSE mounts): read unlocked rather than read {} and save one entry over the cache
+                print(f"warning: whois cache {path} cannot be locked ({exc}); reading it unlocked", file=sys.stderr)
             return json.load(handle)   # instead of seeing a truncated file, returning {} and saving ONE entry over the whole cache
     except (OSError, ValueError):
         return {}
