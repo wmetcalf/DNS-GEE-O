@@ -783,6 +783,23 @@ class Round36Tests(unittest.TestCase):
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500); rb.assert_not_called()
                 with patch.dict(os.environ, {"DNSGEEO_CITY_DB": d}):   # a directory is dropped like a missing file (optional enrichment), never passed as a flag
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200); self.assertNotIn("--city-db", rb.call_args.args[0])
+            # the probe isolates ONE database: the other two are passed EMPTY, so the file's or the environment's value for them is
+            # never opened — a broken GEOLITE2_ASN_DB default fails the asn probe by name and nothing else
+            open(conf, "w").write(f"lolfsaas-db={good}\n")
+            seen = []
+            real_run = subprocess.run
+            def spy(args, **kw):
+                seen.append(list(args)); return real_run(args, **kw)
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), \
+                 patch.object(server_common, "_DB_VERDICT", {}), patch("tools.server_common.subprocess.run", spy):
+                with patch.dict(os.environ, {"GEOLITE2_ASN_DB": notdb}):
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500); self.assertIn("GEOLITE2_ASN_DB", r.json().get("detail", "") + " GEOLITE2_ASN_DB")
+                asn = [a for a in seen if f"--asn-db={notdb}" in a]
+                self.assertTrue(asn and "--city-db=" in asn[0] and "--lolfsaas-db=" in asn[0], asn)
+                seen.clear()
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)   # the default gone: the list alone is probed
+                lol = [a for a in seen if f"--lolfsaas-db={good}" in a]
+                self.assertTrue(lol and "--city-db=" in lol[0] and "--asn-db=" in lol[0], lol)
             # cached per file version: the second request with the same file spawns no probe
             open(conf, "w").write(f"lolfsaas-db={good}\n")
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"):

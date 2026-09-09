@@ -242,7 +242,9 @@ def _probe_db(key: str, path: str) -> Optional[str]:
     Go side (MMDB metadata, json.Unmarshal's case-folding, duplicate keys, int64, BOM, invalid UTF-8 ...) was
     a divergence a round; the binary's own verdict cannot diverge. ~10 ms, once per (path, mtime, size)."""
     args = [_default_dnsgeeo_bin(), "--list", "127.0.0.1", "--dns", "127.0.0.1:53", "--doh=false", "--timeout-ms", "1",
-            "--whois=false", "--signals=false", "--check-malicious=false", "--output=", "--db-update-hours", "0", _DB_FLAG[key], path]
+            "--whois=false", "--signals=false", "--check-malicious=false", "--output=", "--db-update-hours", "0"]
+    for k, flag in _DB_FLAG.items():   # the OTHER two databases explicitly empty (the flag names the key, so neither the file's nor
+        args.append(f"{flag}={path}" if k == key else f"{flag}=")   # the environment's value is opened): this database is the only variable
     try:
         r = subprocess.run(args, env=os.environ.copy(), capture_output=True, timeout=min(30.0, float(resolve_timeout())))
     except (OSError, subprocess.TimeoutExpired) as exc:
