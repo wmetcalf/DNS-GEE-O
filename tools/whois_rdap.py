@@ -70,8 +70,10 @@ def _load_afraid_public_domains():
     if _AFRAID_PUBLIC_DOMAINS is not None:
         return _AFRAID_PUBLIC_DOMAINS
 
+    lolfsaas = os.getenv("DNSGEEO_LOLFSAAS_DB", "")   # the data directory is dirname of this path (serve_all.sh, data_refresh.py agree)
     candidates = [   # the configured path FIRST, like _get_psl: the image's baked copy always exists in the container and used to win over it
         os.getenv("DNSGEEO_AFRAID_DOMAINS_PATH", ""),
+        os.path.join(os.path.dirname(lolfsaas), "afraid_public_domains.txt") if lolfsaas else "",   # the relocated data dir: what the image sync writes and the Redis loader reads
         os.path.join(os.path.dirname(__file__), "..", "data", "afraid_public_domains.txt"),
         os.path.join(os.path.dirname(__file__), "data", "afraid_public_domains.txt"),
     ]

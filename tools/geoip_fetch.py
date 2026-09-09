@@ -132,7 +132,14 @@ def main():
     except ValueError:   # tolerant like every other numeric knob here: an operator's typo must not freeze GeoIP forever
         print(f"warning: DNSGEEO_GEOIP_REFRESH_HOURS={raw!r} is not a whole number of hours; using 96", file=sys.stderr, flush=True)
         refresh_hours = 96
-    force_refresh = os.environ.get("DNSGEEO_GEOIP_FORCE_DOWNLOAD", "0") == "1"
+    raw_force = os.environ.get("DNSGEEO_GEOIP_FORCE_DOWNLOAD", "").strip().lower()
+    if raw_force in ("1", "true", "yes", "on"):   # the composes spell their flags "true": every spelling the supervisor's bool_or takes
+        force_refresh = True
+    elif raw_force in ("", "0", "false", "no", "off"):
+        force_refresh = False
+    else:
+        print(f"warning: DNSGEEO_GEOIP_FORCE_DOWNLOAD={raw_force!r} is not a boolean (1/true/yes/on or 0/false/no/off); treating as off", file=sys.stderr, flush=True)
+        force_refresh = False
 
     needs_city = force_refresh or needs_refresh(city_db, refresh_hours)
     needs_asn = force_refresh or needs_refresh(asn_db, refresh_hours)

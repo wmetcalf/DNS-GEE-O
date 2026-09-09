@@ -249,6 +249,19 @@ locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisi
 # fresh data and skips.
 FORCE="$(bool_or "${DNSGEEO_STARTUP_FORCE_REFRESH:-}" 0 DNSGEEO_STARTUP_FORCE_REFRESH)"
 SKIP="$(bool_or "${DNSGEEO_SKIP_DATA_REFRESH:-}" 0 DNSGEEO_SKIP_DATA_REFRESH)"
+startup_refresh() {  # the initial data_refresh.py run (under the lock); with DNSGEEO_SKIP_DATA_REFRESH it runs OFFLINE (no download; it still loads the volume's copies into Redis)
+  # a FORCED startup refresh is forced ONCE per volume, not once per replica: on the -lb stack all
+  # four replicas carry the same DNSGEEO_STARTUP_FORCE_REFRESH, took the lock in turn and each
+  # re-downloaded both GeoLite2 editions on one key — the very burst the shared lock exists to prevent.
+  # The forcing run leaves a marker; a sibling that finds it younger than an hour runs an ordinary refresh.
+  force="$FORCE"
+  if [ "$force" = "1" ] && [ -n "$(find "$DATA_DIR" -maxdepth 1 -name .forced-refresh -mmin -60 2>/dev/null)" ]; then
+    echo "a sibling replica forced the refresh within the hour: running an ordinary refresh instead of forcing again" >&2; force=0
+  fi
+  DNSGEEO_DATA_FORCE_REFRESH="$force" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2
+  [ "$force" = "1" ] && touch "$DATA_DIR/.forced-refresh" 2>/dev/null
+  return 0
+}
 startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); runs under the lock; rc 75 = lock not obtained
   if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
     ( if [ "$1" -gt 0 ]; then
@@ -257,13 +270,10 @@ startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); run
       else
         flock -n 9 || exit "$LOCK_TIMEOUT_RC"
       fi
-      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs
-      # with DNSGEEO_SKIP_DATA_REFRESH the script runs OFFLINE (no download; it still loads the volume's copies into Redis)
-      DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2
+      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs; startup_refresh
       exit 0 ) 9>>"$REFRESH_LOCK"
   else
-    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs
-    DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2
+    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs; startup_refresh
   fi
 }
 startup_volume_work 0 &
