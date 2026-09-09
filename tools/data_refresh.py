@@ -61,8 +61,12 @@ def _copy_with_deadline(response, out, url, chunk=1 << 20):
     abandoned)."""
     deadline = time.monotonic() + download_total_budget()
     declared = response.getheader("Content-Length") if hasattr(response, "getheader") else None
-    declared = declared.strip() if declared else None   # http.client keeps a header's trailing whitespace: "100 " is a valid length
-    expected = int(declared) if declared and declared.isdigit() else None
+    # http.client keeps a header's trailing whitespace ("100 ") and joins REPEATED headers ("100, 100"):
+    # both are valid lengths; two DIFFERENT values are not a length at all and the body cannot be trusted
+    values = sorted({v.strip() for v in declared.split(",")} - {""}) if declared else []
+    if len(values) > 1:
+        raise OSError(f"{url}: conflicting Content-Length headers {values}; refusing the body")
+    expected = int(values[0]) if values and values[0].isdigit() else None
     total = 0
     while True:
         buf = response.read1(chunk) if hasattr(response, "read1") else response.read(chunk)
