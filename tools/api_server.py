@@ -32,9 +32,26 @@ try:
 )
 except ImportError:
     import server_common
-    from server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
-                               check_binary_config, check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
-                               run_dnsgeeo_psl_private_list)
+    from server_common import (
+        BadDomain,
+        BinaryConfigError,
+        BodyCap,
+        EmptyBatch,
+        MAX_BODY_BYTES,
+        ResolveTimeout,
+        check_batch,
+        check_binary_config,
+        check_dns_allowed,
+        check_doh_compatible,
+        dnsgeeo_args,
+        effective_dns,
+        flagged_keys,
+        normalize_dns,
+        normalize_domains,
+        psl_args,
+        run_dnsgeeo,
+        run_dnsgeeo_psl_private_list,
+    )
 
 
 MAX_DOMAINS = 5000            # (server_common.check_batch holds the byte bound: the list is one --list argument)

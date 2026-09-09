@@ -704,6 +704,15 @@ class Round36Tests(unittest.TestCase):
                 r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
                 server_common.check_binary_config(server_common.flagged_keys(server_common.psl_args(pretty=True)))
 
+    def test_script_mode_import_lists_match_package_mode(self):
+        # serve_all.sh runs mcp_server.py as a SCRIPT (the `from server_common import` fallback): a name added to the
+        # package-mode list only imported fine and failed at the first tool call with NameError, REST healthy the while
+        import ast
+        for f in ("api_server.py", "mcp_server.py"):
+            tree = ast.parse(pathlib.Path(__file__).with_name(f).read_text())
+            lists = {n.module: sorted(a.name for a in n.names) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("tools.server_common", "server_common")}
+            self.assertEqual(lists.get("tools.server_common"), lists.get("server_common"), f)
+
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
             self.assertIsNone(server_common.default_dns())
