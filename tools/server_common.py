@@ -122,10 +122,12 @@ def check_batch(domains) -> None:
 
 
 def normalize_dns(dns: Optional[str]) -> Optional[str]:
-    """What a request's `dns` MEANS: None, "" and whitespace are all "the server default" — run_dnsgeeo
-    falls back on any falsy value, so the default-resolver guards must key on the same reading, or
-    `"dns": ""` (what a form or a null-to-empty serializer sends) skips them."""
-    return (dns or "").strip() or None
+    """What a request's `dns` MEANS, as the binary reads it: split on commas, trimmed, blanks dropped and
+    rejoined — so "", whitespace and "," (a list of nothing) are all "the server default", exactly the
+    reading the binary's ParseServers gives them. The default-resolver guards key on this, or `"dns": ","`
+    would pass the allowlist with no entry to check and reach the binary's built-in 8.8.8.8."""
+    entries = [e.strip() for e in (dns or "").split(",") if e.strip()]
+    return ",".join(entries) or None
 
 
 def _config_paths() -> list:

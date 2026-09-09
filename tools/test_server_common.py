@@ -501,6 +501,19 @@ class Round36Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
 
+    def test_comma_only_dns_is_the_default_and_guarded(self):
+        nd = server_common.normalize_dns
+        self.assertIsNone(nd(",")); self.assertIsNone(nd(" , ,")); self.assertEqual(nd(" 9.9.9.9:53 ,, 8.8.8.8:53 "), "9.9.9.9:53,8.8.8.8:53")
+        c = self._client()
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "9.9.9.9:53", "DNSGEEO_DEFAULT_DNS": "10.0.0.7:53"}):
+            with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": ","}).status_code, 500)   # the (off-list) default is what "," means: guarded, never the binary's built-in
+                rb.assert_not_called()
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "9.9.9.9:53", "DNSGEEO_DEFAULT_DNS": "9.9.9.9:53"}):
+            with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": ","}).status_code, 200)
+                args = rb.call_args.args[0]; self.assertEqual(args[args.index("--dns") + 1], "9.9.9.9:53")   # the default, not ","
+
     def test_domains_are_validated_as_the_binary_splits_them(self):
         nd = server_common.normalize_domains
         self.assertEqual(nd(["a.com,b.com", " c.com "]), ["a.com", "b.com", "c.com"])
