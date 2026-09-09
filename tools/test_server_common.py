@@ -699,6 +699,10 @@ class Round36Tests(unittest.TestCase):
                             self.assertIn("config file is invalid", str(cm.exception)); rd.assert_called_once()
                     except ImportError:
                         pass
+            open(conf, "w").write("db-update-hours=-1\n")   # main.go refuses this AFTER the --psl-private-list early return: the PSL command line never meets it
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                self.assertEqual(c.get("/psl-private-list").status_code, 200); rb.assert_called_once()
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)   # /resolve does reach it
             open(conf, "w").write("pretty=yes\n")   # the PSL surfaces judge THEIR command line: --pretty is never passed by the REST route
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]") as rb:
                 r = c.get("/psl-private-list"); self.assertEqual(r.status_code, 500, r.text); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()

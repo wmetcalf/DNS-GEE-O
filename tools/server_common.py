@@ -203,7 +203,7 @@ def _binary_config(key: str, flagged: Optional[FrozenSet[str]] = None) -> Option
             if ck in _CONFIG_INT_KEYS:
                 if not re.fullmatch(r"[+-]?[0-9]+", v) or not (-(1 << 63) <= int(v) < (1 << 63)):   # strconv.Atoi: ASCII digits, int64 range
                     raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a whole number; the binary refuses to start on it")
-                if ck == "db-update-hours" and int(v) < 0:   # main.go: "--db-update-hours cannot be negative" -> exit 2
+                if ck == "db-update-hours" and int(v) < 0 and "psl-private-list" not in (flagged or ()):   # main.go: "--db-update-hours cannot be negative" -> exit 2 — a rule AFTER the --psl-private-list early return, so that command line never meets it
                     raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} cannot be negative; the binary refuses to start on it")
         return last.get(key, (None, None))[1]
     return None
