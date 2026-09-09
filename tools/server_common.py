@@ -508,23 +508,31 @@ class BodyCap:
         for k, v in scope.get("headers") or []:
             if k == b"content-length" and v.isdigit() and int(v) > self.cap:
                 return await self._reject(send)
-        state = {"seen": 0, "over": False, "inner_started": False, "answered": False}
+        state = {"seen": 0, "over": False, "done": False, "inner_started": False, "answered": False}
 
         async def counting_receive():
-            if state["over"]:
+            if state["over"] or state["done"]:
                 return {"type": "http.disconnect"}
-            msg = await receive()
-            if msg["type"] == "http.request":
-                state["seen"] += len(msg.get("body", b""))
+            # the body is ASSEMBLED here (at most `cap` bytes) and handed to the app in ONE message once complete:
+            # forwarding chunks as they arrived let the app parse a prefix that happened to be complete JSON (or,
+            # with a trailing sentinel, a UTF-16 body whose last code unit the sentinel completed) and run the
+            # resolver before the 413. An overflowed body is replaced by a single NUL byte — valid UTF-8 (FastMCP
+            # decodes before it parses; a 0xFF crashed its session) but half a UTF-16 unit and no JSON in any
+            # encoding — so the handler never runs and the app's parse error is replaced by the 413 below. Not an
+            # exception: one raised here unwound through FastMCP's task groups as ~54 lines of traceback per request
+            parts = []
+            while True:
+                msg = await receive()
+                if msg["type"] != "http.request":
+                    return msg
+                parts.append(msg.get("body", b""))
+                state["seen"] += len(parts[-1])
                 if state["seen"] > self.cap:
-                    # the app sees an ENDED body whose last byte is a NUL — no JSON parser accepts that, so the request
-                    # handler NEVER runs (a truncated body that happened to end on a complete object made the resolver
-                    # run before the 413) — and whatever it answers to the parse error is replaced by the 413 below.
-                    # Not an exception: one raised here unwound through FastMCP's session task groups as ~54 lines of
-                    # "session crashed" traceback per refused request
                     state["over"] = True
                     return {"type": "http.request", "body": b"\x00", "more_body": False}
-            return msg
+                if not msg.get("more_body", False):
+                    state["done"] = True
+                    return {"type": "http.request", "body": b"".join(parts), "more_body": False}
 
         async def guarded_send(msg):
             if state["over"] and not state["inner_started"]:
@@ -535,7 +543,12 @@ class BodyCap:
             if msg["type"] == "http.response.start":
                 state["inner_started"] = True
             await send(msg)
-        await self.inner(scope, counting_receive, guarded_send)
+        try:
+            await self.inner(scope, counting_receive, guarded_send)
+        except Exception:
+            if not (state["over"] and not state["inner_started"]):
+                raise
+            # the app raised on the sentinel instead of answering: the refusal is still ours to send, once
         if state["over"] and not state["inner_started"] and not state["answered"]:   # the app answered nothing at all
             state["answered"] = True
             await self._reject(send)

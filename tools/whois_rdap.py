@@ -563,10 +563,12 @@ def save_cache(path, data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
-        try:   # keep the PREVIOUS file's mode: a cache an operator made 0600 must not become 0644 on the first rewrite (mkstemp is 0600; a new file is 0644 as before)
+        try:   # keep the PREVIOUS file's mode: a cache an operator made 0600 must not become 0644 on the first rewrite (mkstemp is 0600)
             mode = os.stat(path).st_mode & 0o777
-        except OSError:
-            mode = 0o644
+        except OSError:   # a NEW file: what open(path, "w") would have given it — 0666 under the process umask, so a 0077 umask still yields 0600
+            cur = os.umask(0)
+            os.umask(cur)
+            mode = 0o666 & ~cur
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:

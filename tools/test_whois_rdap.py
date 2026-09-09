@@ -82,6 +82,15 @@ class Round36WhoisTests(unittest.TestCase):
         self.assertEqual(f("T.Kabu <webmaster@fvg-on.net>"), "")
         self.assertEqual(f("===END PRIVATE DOMAINS==="), "")
 
+    def test_new_cache_honours_a_restrictive_umask(self):
+        old = os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "c.json"); whois_rdap.save_cache(p, {"a": 1})
+                self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        finally:
+            os.umask(old)
+
     def test_save_cache_writes_through_a_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             target = os.path.join(d, "target.json"); link = os.path.join(d, "link.json")
@@ -90,9 +99,10 @@ class Round36WhoisTests(unittest.TestCase):
             self.assertTrue(os.path.islink(link)); self.assertEqual(whois_rdap.load_cache(target), {"new": 2})   # the link survives, the TARGET got the data
 
     def test_save_cache_keeps_the_file_world_readable(self):
+        cur = os.umask(0); os.umask(cur)
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "c.json"); whois_rdap.save_cache(p, {"a": 1})
-            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o644")   # a NEW cache: as before
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), oct(0o666 & ~cur))   # a NEW cache: what open(path, "w") gave it under this umask
             os.chmod(p, 0o600); whois_rdap.save_cache(p, {"a": 2})
             self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")   # a PRIVATE cache stays private across the rewrite
 
