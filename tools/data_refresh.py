@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Refresh all dnsgeeo data sources if stale."""
 
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))   # sibling modules (server_common) resolve from a script run, `-m tools.data_refresh` and `from tools import data_refresh` alike
 import os
 import tempfile
 import sys
@@ -84,6 +86,9 @@ def offline() -> bool:
     return os.environ.get("DNSGEEO_SKIP_DATA_REFRESH", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+FAILURES: list = []   # every download or child that failed this run: main() reports them in its exit status
+
+
 def download_url(url, dest_path):
     """Download a URL to a file atomically."""
     if offline():
@@ -107,6 +112,7 @@ def download_url(url, dest_path):
         return True
     except Exception as exc:
         log(f"Download failed ({url}): {exc}")
+        FAILURES.append(url)
         return False
     finally:
         # also on SystemExit (the SIGTERM handler below): a temp on the persistent volume
@@ -469,6 +475,7 @@ def refresh_geoip(refresh_hours):
                     proc.wait(timeout=budget)
                     if proc.returncode != 0:   # a child that died (a bad knob, a failed download) must not read as a fine refresh
                         log(f"warning: GeoIP refresh exited with status {proc.returncode} (see the lines above); the databases were not refreshed")
+                        FAILURES.append("geoip_fetch")
                 except subprocess.TimeoutExpired:
                     log(f"GeoIP refresh exceeded {budget}s; terminating it")
             finally:
@@ -510,7 +517,7 @@ def main():
     refresh_psl(psl_path, effective_hours)
 
     # Signal data refresh (only when signals are enabled)
-    from server_common import env_bool   # the same spelling rule as the API and the supervisor's gate
+    from server_common import env_bool   # the same spelling rule as the API and the supervisor's gate (sibling path inserted at import)
     if env_bool("DNSGEEO_SIGNALS"):
         redis_url = os.environ.get("DNSGEEO_SIGNALS_REDIS")
         if not redis_url:
@@ -521,6 +528,9 @@ def main():
         data_dir = os.path.dirname(lolfsaas_path) or "/app/data"
         refresh_signals(redis_url, tranco_tier, data_dir, effective_hours, lolfsaas_path=lolfsaas_path, psl_path=psl_path)
 
+    if FAILURES:   # everything that could run has run; the status says the run was not whole (the supervisor's forced-refresh marker depends on it)
+        log(f"refresh completed with {len(FAILURES)} failure(s): {', '.join(FAILURES)}")
+        return 2
     return 0
 
 

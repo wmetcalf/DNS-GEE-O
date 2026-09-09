@@ -318,11 +318,13 @@ try:
 except Exception:
     sys.exit(2)
 sys.exit(0 if loaded else 1)" 2>/dev/null; }
-      waited=0; said=""
+      waited=0; said=""; unreachable=0
       while :; do
         signals_loaded && rc=0 || rc=$?   # (set -e: the status must be captured in a list)
         [ "$rc" -eq 0 ] && break          # loaded
-        [ "$rc" -eq 1 ] || break          # 1 = reachable and empty; anything else (unreachable, no client) = cannot know
+        if [ "$rc" -ne 1 ]; then          # cannot ask (unreachable, no client): redis is usually still starting on the same `up` — give it a bounded moment, then bind rather than guess
+          unreachable=$((unreachable + 5)); [ "$unreachable" -lt "${DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S:-60}" ] || { echo "warning: redis could not be asked for ${unreachable}s; binding the API without waiting for a signal load" >&2; break; }
+        else unreachable=0; fi
         [ -n "$said" ] || { echo "waiting for the first signal load (redis holds no signal sets yet; up to ${LOCK_WAIT}s) before binding the API" >&2; said=1; }
         kill -0 "$INIT_BG_PID" 2>/dev/null || break   # the queued work ended (or was killed): nothing more will load it now
         [ "$waited" -lt "$LOCK_WAIT" ] || { echo "warning: no signal load after ${LOCK_WAIT}s; binding the API with empty signal sets" >&2; break; }
