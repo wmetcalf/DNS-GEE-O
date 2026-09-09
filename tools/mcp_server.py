@@ -55,7 +55,7 @@ def dnsgeeo_resolve(
         city_db: Path to GeoLite2-City.mmdb (optional)
         asn_db: Path to GeoLite2-ASN.mmdb (optional)
         whois: Enable WHOIS/RDAP lookup (default: the binary's default, true; DNSGEEO_WHOIS_TOOL/DNSGEEO_WHOIS_PYTHON are honoured either way)
-        whois_timeout_ms: WHOIS timeout in milliseconds (default: 3000)
+        whois_timeout_ms: WHOIS timeout in milliseconds (default: the binary's default, 20000)
         doh: Use DNS over HTTPS for all queries (default: DNSGEEO_DOH when set, else the binary's own default)
         signals: Enable Redis-backed domain signal lookups (default: DNSGEEO_SIGNALS when set, else the binary's own default)
 

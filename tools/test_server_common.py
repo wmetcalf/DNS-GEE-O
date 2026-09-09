@@ -104,5 +104,46 @@ class BooleanKnobTests(unittest.TestCase):
             self.assertFalse([a for a in args if a.startswith("--doh") or a.startswith("--signals")], args)
 
 
+class RedactionAndHelperTests(unittest.TestCase):
+    """Rounds 29/30: credentials never leave the process; the configured whois helper reaches every entry point."""
+
+    def test_redact_shapes(self):
+        for raw in ('parse "redis://user:pa/ss@redis.internal:6379/0": invalid port',
+                    'net/url: invalid userinfo redis://u:p w@host/0',
+                    'redis://u:p@ss@host:6379/0', 'signals: dial redis://admin:P%zzWORD@redis:6379/0'):
+            out = server_common._redact(raw)
+            self.assertNotIn("pa/ss", out); self.assertNotIn("p w", out); self.assertNotIn("p@ss", out); self.assertNotIn("P%zzWORD", out)
+            self.assertIn("<redacted>", out)
+        self.assertEqual(server_common._redact("redis://[::1]:6379/0 fine"), "redis://[::1]:6379/0 fine")
+
+    def test_whois_helper_reaches_both_entry_points(self):
+        import os
+        from unittest.mock import patch
+        os.environ["DNSGEEO_WHOIS_TOOL"] = "/opt/x/whois_rdap.py"; os.environ["DNSGEEO_WHOIS_PYTHON"] = "/opt/venv/bin/python"
+        try:
+            with patch("tools.server_common._run_binary", return_value=b"[]") as m:
+                server_common.run_dnsgeeo(["example.com"])
+                a = m.call_args.args[0]; self.assertIn("/opt/x/whois_rdap.py", a); self.assertIn("/opt/venv/bin/python", a)
+                server_common.run_dnsgeeo_psl_private_list()
+                a = m.call_args.args[0]; self.assertIn("/opt/x/whois_rdap.py", a); self.assertIn("/opt/venv/bin/python", a)
+        finally:
+            os.environ.pop("DNSGEEO_WHOIS_TOOL"); os.environ.pop("DNSGEEO_WHOIS_PYTHON")
+        with patch("tools.server_common._run_binary", return_value=b"[]") as m:
+            server_common.run_dnsgeeo(["example.com"])
+            self.assertFalse([x for x in m.call_args.args[0] if x.startswith("--whois-")], "nothing configured: no helper flags")
+
+    def test_api_500_detail_is_generic(self):
+        from unittest.mock import patch
+        try:
+            from fastapi.testclient import TestClient
+            from tools.api_server import app
+            client = TestClient(app, raise_server_exceptions=False)   # needs httpx too
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"fastapi test client unavailable: {exc}")
+        with patch("tools.server_common._run_binary", side_effect=RuntimeError("dnsgeeo failed: redis://u:secret@h/0")):
+            r = client.post("/resolve", json={"domains": ["example.com"]})
+        self.assertEqual(r.status_code, 500); self.assertNotIn("secret", r.text)
+
+
 if __name__ == "__main__":
     unittest.main()

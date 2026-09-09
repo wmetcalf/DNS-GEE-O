@@ -9,12 +9,13 @@ import signal
 from typing import Any, Dict, List, Optional
 
 
-_CRED = re.compile(r"://[^/\s]+@")   # user:password@ in any URL the binary may quote back (go-redis quotes the whole URL on a parse error); greedy to the LAST @ before the host, since a raw password may itself contain one
+_QUOTED_URL = re.compile(r'(parse )"[^"]*://[^"]*"')   # go-redis / net/url quote the WHOLE offending URL: `parse "redis://…"` — and it is offending precisely because the userinfo holds a '/', a space or a bad escape
+_CRED = re.compile(r"://.*@")   # user:password@ anywhere else: greedy to the LAST @ on the line (a raw password may contain '/', '@' or spaces); over-redaction is the safe side
 
 
 def _redact(text: str) -> str:
-    """The binary's stderr is surfaced to callers: strip URL credentials before it leaves this process."""
-    return _CRED.sub("://<redacted>@", text)
+    """The binary's stderr is surfaced to callers and written to the log: strip URL credentials first."""
+    return _CRED.sub("://<redacted>@", _QUOTED_URL.sub(r'\1"<redacted>"', text))
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -89,7 +90,7 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
         try:
             out, err = proc.communicate(timeout=resolve_timeout())
             if err:   # the binary's (and its whois helper's) diagnostics used to reach the server log via an inherited stderr: keep that
-                sys.stderr.write("[dnsgeeo] " + err.decode("utf-8", "replace").rstrip()[-4000:].replace("\n", "\n[dnsgeeo] ") + "\n")
+                sys.stderr.write("[dnsgeeo] " + _redact(err.decode("utf-8", "replace").rstrip()[-4000:]).replace("\n", "\n[dnsgeeo] ") + "\n")
                 sys.stderr.flush()
         except subprocess.TimeoutExpired:
             try:
@@ -98,7 +99,7 @@ def _run_binary(args: List[str], env: Dict[str, str]) -> bytes:
                 pass
             _, err = proc.communicate()   # drain what the binary said before it wedged: that is the diagnostic
             if err:
-                sys.stderr.write("[dnsgeeo] " + err.decode("utf-8", "replace").rstrip()[-4000:].replace("\n", "\n[dnsgeeo] ") + "\n")
+                sys.stderr.write("[dnsgeeo] " + _redact(err.decode("utf-8", "replace").rstrip()[-4000:]).replace("\n", "\n[dnsgeeo] ") + "\n")
                 sys.stderr.flush()
             raise ResolveTimeout(f"dnsgeeo did not finish within {resolve_timeout()}s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
         if proc.returncode != 0:
@@ -230,10 +231,12 @@ def run_dnsgeeo_psl_private_list(
     args = [_default_dnsgeeo_bin(), "--psl-private-list"]
     if pretty:
         args.append("--pretty")
-    if whois_tool:
-        args += ["--whois-tool", whois_tool]
-    if whois_python:
-        args += ["--whois-python", whois_python]
+    tool = whois_tool or os.environ.get("DNSGEEO_WHOIS_TOOL", "").strip()   # the same configured helper as run_dnsgeeo: without it the binary auto-detects ./tools/whois_rdap.py relative to its cwd, or exits 2
+    if tool:
+        args += ["--whois-tool", tool]
+    py = whois_python or os.environ.get("DNSGEEO_WHOIS_PYTHON", "").strip()
+    if py:
+        args += ["--whois-python", py]
     if whois_timeout_ms is not None:
         args += ["--whois-timeout-ms", str(whois_timeout_ms)]
 
