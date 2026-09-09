@@ -13,6 +13,11 @@ import urllib.parse
 import urllib.request
 
 import whois
+
+try:
+    import idna   # IDNA 2008 (RFC 5892 contextual rules); the stdlib 'idna' codec is IDNA 2003 and MAPS the joiners AWAY
+except ImportError:   # pragma: no cover — requirements.txt names it; a bare checkout without it refuses the context codepoints
+    idna = None
 from publicsuffixlist import PublicSuffixList
 
 DDNS_SUFFIX_PROVIDERS = {
@@ -416,7 +421,38 @@ def valid_hostname(name):
     RDAP URL and the answer cached under the caller's spelling."""
     if not name or len(name) > 253:
         return False
-    return all(c in "._-\u200c\u200d" or c.isalnum() or unicodedata.category(c).startswith("M") for c in name)   # ZWNJ/ZWJ: IDNA CONTEXTJ, valid inside a Persian or Indic label (category Cf, so neither alnum nor a mark)
+    if not all(c in "._-" or c in _IDNA_CONTEXT or c.isalnum() or unicodedata.category(c).startswith("M") for c in name):
+        return False
+    if name.isascii():
+        return True
+    try:   # a Unicode name must have ONE A-label: what RDAP and WHOIS are asked about (see _alabel)
+        _alabel(name)
+    except ValueError:
+        return False
+    return True
+
+
+# The codepoints IDNA 2008 admits only in context (RFC 5892 appendix A): the joiners ZWNJ/ZWJ (CONTEXTJ — a Persian
+# نامه‌ای or a Devanagari conjunct) and the five CONTEXTO marks (Catalan col·legi.cat, Greek keraia, Hebrew geresh/
+# gershayim, the katakana middle dot). Category Cf/Po, so neither alnum nor a mark; the idna package rules on context.
+_IDNA_CONTEXT = "\u200c\u200d\u00b7\u0375\u05f3\u05f4\u30fb"
+
+
+def _alabel(name):
+    """The A-label (punycode) RDAP and WHOIS are asked about. IDNA 2008 via the idna package: the stdlib codec
+    is IDNA 2003 and maps ZWNJ/ZWJ to NOTHING, so python-whois's own domain.encode('idna') turned نامه‌ای.com
+    into xn--mgba3gch31f.com — a DIFFERENT registered name (نامهای.com) — and its registrar and dates were
+    cached under the caller's spelling. Raises ValueError for a name IDNA refuses (a joiner out of context)."""
+    if name.isascii():
+        return name
+    if idna is None:
+        if any(c in _IDNA_CONTEXT for c in name):
+            raise ValueError("the idna package is not installed: a name with a contextual codepoint cannot be encoded faithfully")
+        return name.encode("idna").decode("ascii")   # no context codepoint: the two codecs agree
+    try:
+        return idna.encode(name).decode("ascii")
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
 
 
 def _env_int(name, default):
@@ -431,7 +467,7 @@ def _env_int(name, default):
 
 
 def rdap_lookup(domain, timeout):
-    url = f"https://rdap.org/domain/{urllib.parse.quote(domain, safe='')}"
+    url = f"https://rdap.org/domain/{urllib.parse.quote(_alabel(domain), safe='')}"   # RFC 7482: the A-label; a U-label with a joiner is a different question
     req = urllib.request.Request(url, headers={"Accept": "application/rdap+json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read().decode("utf-8", errors="replace")
@@ -509,7 +545,7 @@ def _iso(value):
 
 
 def whois_lookup(domain):
-    res = whois.whois(domain)
+    res = whois.whois(_alabel(domain))   # python-whois encodes with the IDNA 2003 codec itself: hand it the A-label so the joiners survive
     created = normalize_datetime(res.creation_date)
     registrant_org = getattr(res, "org", None)
     registrant_address_parts = []

@@ -892,6 +892,15 @@ class Round36Tests(unittest.TestCase):
                 with patch("tools.server_common._probe_db", side_effect=AssertionError("probed again")):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
 
+    def test_psl_list_timeout_is_not_told_as_the_callers_fault(self):
+        from unittest.mock import patch
+        import io
+        boom = server_common.ResolveTimeout("dnsgeeo did not finish within 2s (try fewer domains, or raise DNSGEEO_RESOLVE_TIMEOUT_S)")
+        with patch("tools.server_common._run_binary", side_effect=boom), patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(server_common.ResolveTimeout) as ctx:
+            server_common.run_dnsgeeo_psl_private_list()
+        self.assertNotIn("fewer domains", str(ctx.exception)); self.assertIn("psl-private-list", str(ctx.exception))
+        self.assertIn("psl-private-list", err.getvalue())   # logged: it is the server's stall
+
     def test_mcp_tools_pass_a_timeout_through_in_its_own_words(self):
         # the REST surface answers a ResolveTimeout with a 504 carrying the cap and its remedies; both MCP tools must say the same
         try:

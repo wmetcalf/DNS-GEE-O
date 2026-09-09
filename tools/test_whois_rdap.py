@@ -25,10 +25,31 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(len(whois_rdap.psl_private_info("example.com")), 6)
 
     def test_hostname_shape(self):
-        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example", "उदाहरण.duckdns.org", "bücher.example", "日本語.jp", "نامه\u200cای.duckdns.org", "क्\u200dष.example"):   # IDN with combining marks (Devanagari vowel signs are category Mn/Mc) and the CONTEXTJ joiners (category Cf)
+        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example", "उदाहरण.duckdns.org", "bücher.example", "日本語.jp", "نامه\u200cای.duckdns.org", "क्\u200dष.example", "col·legi.cat", "ノ・ハ.jp"):   # IDN with combining marks (Devanagari vowel signs are category Mn/Mc), the CONTEXTJ joiners (category Cf) and CONTEXTO marks
             self.assertTrue(whois_rdap.valid_hostname(ok), ok)
-        for bad in ("x#y.com", "evil.com/../../x", "a?b=c.com", "user@host.com", "a b.com", "a:53", ""):
+        for bad in ("x#y.com", "evil.com/../../x", "a?b=c.com", "user@host.com", "a b.com", "a:53", "", "ab\u200ccd.com", "co·mo.com"):   # a joiner or a middle dot OUT of context (col·lab is IN context: the dot sits between two l) is what IDNA refuses
             self.assertFalse(whois_rdap.valid_hostname(bad), bad)
+
+    def test_lookups_ask_about_the_idna2008_alabel(self):
+        # the stdlib codec (python-whois's own) maps ZWNJ away: نامه‌ای.com became xn--mgba3gch31f.com, the registrar of ANOTHER name
+        import types
+        name = "نامه\u200cای.com"
+        self.assertEqual(name.encode("idna"), b"xn--mgba3gch31f.com")   # the trap, as the stdlib has it
+        asked = []
+        fake = types.SimpleNamespace(creation_date=None, expiration_date=None, updated_date=None, registrar="R", name_servers=None, emails=None, org=None, address=None, city=None, state=None, country=None, zipcode=None, dnssec=None, status=None, registrant_postal_code=None)
+        with patch.object(whois_rdap.whois, "whois", lambda domain: asked.append(domain) or fake):
+            whois_rdap.whois_lookup(name)
+        self.assertEqual(asked, ["xn--mgba3gch31f060k.com"])
+        seen = {}
+        class _Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"{}"
+        with patch.object(whois_rdap.urllib.request, "urlopen", lambda req, timeout=None: seen.setdefault("url", req.full_url) and _Resp()):
+            url, _ = whois_rdap.rdap_lookup(name, 5)
+        self.assertEqual(url, "https://rdap.org/domain/xn--mgba3gch31f060k.com")
+        self.assertEqual(whois_rdap._alabel("col·legi.cat"), "xn--collegi-xma.cat")
+        self.assertEqual(whois_rdap._alabel("example.com"), "example.com")
 
     def test_rdap_url_is_encoded(self):
         seen = {}

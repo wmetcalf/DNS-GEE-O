@@ -639,6 +639,9 @@ def run_dnsgeeo_psl_private_list(
     args = psl_args(pretty=pretty, whois_tool=whois_tool, whois_python=whois_python, whois_timeout_ms=whois_timeout_ms)
     try:
         output = _run_binary(args, os.environ.copy())
+    except ResolveTimeout as exc:   # the resolve message's 'try fewer domains' is caller-fault vocabulary; this call takes no domains — a stall here is the server's
+        sys.stderr.write(f"[dnsgeeo] psl-private-list: {exc}\n"); sys.stderr.flush()
+        raise ResolveTimeout(f"dnsgeeo --psl-private-list did not finish within {resolve_timeout()}s (a server-side stall, logged; raise DNSGEEO_RESOLVE_TIMEOUT_S if the list is that slow to build)") from None
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
         raise RuntimeError(f"dnsgeeo failed: {_redact(stderr.strip() or str(exc))}") from exc
