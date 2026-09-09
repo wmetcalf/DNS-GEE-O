@@ -103,7 +103,9 @@ seed_db() {
   # a unique temp (mktemp, O_EXCL), never a fixed or a PID-derived name: replicas share
   # /app/data and each container's PID namespace hands the same PIDs out
   tmp="$(mktemp --suffix=.tmp "$2.XXXXXX")" || { echo "warning: could not create a temp file next to $2" >&2; return 0; }
-  if cp -p "$GEOIP_SEED_DIR/$1" "$tmp" && mv -f "$tmp" "$2"; then
+  # plain cp, NOT cp -p: -p would stamp the temp with the seed's (old) mtime and the startup
+  # *.tmp sweep — "older than an hour" — would delete a sibling replica's copy in flight
+  if cp "$GEOIP_SEED_DIR/$1" "$tmp" && mv -f "$tmp" "$2"; then
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
   else
     rm -f "$tmp"
@@ -149,7 +151,7 @@ sync_image_data() {
     fi
     # atomic: another replica's API may be reading the file this replaces
     t="$(mktemp --suffix=.tmp "$dst.XXXXXX")" || continue
-    if cp -p "$src" "$t" && mv -f "$t" "$dst"; then
+    if cp "$src" "$t" && mv -f "$t" "$dst"; then   # plain cp: the temp must carry mtime=now (see seed_db)
       record_image_hash "$n" "$new"
       echo "synced $n from the image" >&2
     else
@@ -171,7 +173,9 @@ LOCK_TIMEOUT_RC=75   # flock -E: EX_TEMPFAIL, never a status data_refresh.py its
 # on the persistent volume now; nothing else would ever reclaim them. EVERY writer — the python
 # downloads and the shell copies above — names its temp <file>.<random>.tmp so one sweep covers all
 # (recursive: 13 of the 15 downloads land under $DATA_DIR/sublime, the two largest among them)
-find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
+# It runs UNDER the refresh lock (below, with the image sync) so it can never race a sibling
+# replica's writer on the shared volume.
+sweep_stale_temps() { find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true; }
 
 # ONE replica at a time on the shared /app/data (flock on the volume) for EVERY refresh, the
 # startup one and the daily one alike: the others wait, then find fresh data present and skip,
@@ -181,24 +185,27 @@ find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true
 REFRESH_LOCK="${DNSGEEO_REFRESH_LOCK:-$DATA_DIR/.refresh.lock}"
 LOCK_WAIT="$(num_or "${DNSGEEO_REFRESH_LOCK_WAIT_S:-3600}" 3600 DNSGEEO_REFRESH_LOCK_WAIT_S)"   # flock -w rejects a non-number and never runs the command
 locked_refresh() {  # runs data_refresh.py under the lock; args pass through
+  if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
+    echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s, the API binds afterwards)…" >&2
+  fi
   with_refresh_lock "$LOCK_WAIT" python /app/tools/data_refresh.py "$@" || {
     rc=$?
     if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
     return "$rc"; }
 }
-# the image->volume sync, serialised across replicas like every other writer of the volume
-if [ ! -d "$IMAGE_DATA" ]; then
-  :   # nothing to sync (an image built without data-image): don't even take the lock
-elif command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
+# the stale-temp sweep and the image->volume sync, serialised across replicas like every other
+# writer of the volume
+if command -v flock >/dev/null 2>&1 && touch "$REFRESH_LOCK" 2>/dev/null; then
   # in the BACKGROUND under `wait`: a foreground flock waiting on another replica's refresh
   # would defer the TERM trap for up to 600 s (a docker stop would be SIGKILLed, exit 137)
-  ( flock -w 600 9 || { echo "warning: refresh lock held for 600s; image data sync skipped this start" >&2; exit 0; }; sync_image_data ) 9>>"$REFRESH_LOCK" &
+  ( if ! flock -n 9; then echo "waiting for the refresh lock (another replica is refreshing the shared volume)…" >&2; flock -w 600 9 || { echo "warning: refresh lock held for 600s; sweep and image data sync skipped this start" >&2; exit 0; }; fi
+    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; exit 0 ) 9>>"$REFRESH_LOCK" &
   INIT_PID=$!
   wait "$INIT_PID" || true
   INIT_PID=""
 else
-  sync_image_data
+  sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
 fi
 
 # Initial data fetch: whatever is MISSING or older than DNSGEEO_DATA_REFRESH_HOURS is fetched;
