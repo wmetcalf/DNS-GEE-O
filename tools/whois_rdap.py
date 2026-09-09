@@ -429,7 +429,7 @@ def valid_hostname(name):
     RDAP URL and the answer cached under the caller's spelling."""
     if not name or len(name) > 253:
         return False
-    if not all(c in "._-" or c in _IDNA_CONTEXT or c.isalnum() or unicodedata.category(c).startswith("M") for c in name):
+    if not all(_hostname_char(c) for c in name):
         return False
     try:   # a name must have ONE canonical form: what is classified, cached and looked up (see canonical_hostname)
         canonical_hostname(name)
@@ -438,13 +438,27 @@ def valid_hostname(name):
     return True
 
 
+def _hostname_char(c):
+    """ASCII: letters, digits, '.', '_', '-' only (the argv/URL hazards — '/', '#', '?', '@', ':', space — are all
+    ASCII). Non-ASCII: anything but a separator, a control or an unlisted format character; whether it is a
+    NAME is canonical_hostname's ruling, and an emoji (category So) is one on the wire (xn--ls8h.la exists)."""
+    if c.isascii():
+        return c in "._-" or c.isalnum()
+    if c in "\u3002\uff0e\uff61":   # the ideographic/fullwidth full stops UTS 46 maps to '.': a label boundary is the caller's dot, never a mapping's
+        return False
+    return c in _IDNA_CONTEXT or not unicodedata.category(c).startswith(("Z", "C"))
+
+
 def canonical_hostname(name):
     """The ONE spelling every other step works on: UTS 46 mapping (case, width, ignorables) then IDNA 2008, back
     to U-labels. `evil.ｄuckdns.org` (fullwidth d) and `evil.xn--90amc.xn--p1acf` are then the names the PSL
     private rules and the DDNS suffix table are written in — the raw spelling matched neither and was answered
     'not private' with duckdns.org's registrar, and 267 ignorable codepoints each minted a fresh cache key for one
     A-label. The caller's spelling stays in the answer's `domain`. Raises ValueError for a name IDNA refuses."""
-    return ".".join(_canonical_label(label) for label in name.split("."))
+    labels = [_canonical_label(label) for label in name.split(".")]
+    if any("." in label for label in labels):   # a mapping must never move a label boundary
+        raise ValueError("a label maps to more than one label")
+    return ".".join(labels)
 
 
 def _canonical_label(label):
@@ -464,7 +478,26 @@ def _canonical_label(label):
     try:
         return idna.decode(idna.encode(label, uts46=True).decode("ascii"))
     except (idna.IDNAError, UnicodeError) as exc:
-        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+        alabel = _wire_alabel(label, exc)   # a label IDNA 2008 disallows (an emoji) but the wire carries: its A-label IS the canonical form, the same one its xn-- spelling keeps
+        if alabel is None:
+            raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+        return alabel
+
+
+def _wire_alabel(label, refusal):
+    """UTS 46 mapping then plain punycode, for a Unicode label IDNA 2008 refuses only because a codepoint is
+    DISALLOWED (an emoji: xn--ls8h for 💩 is a name the wire carries). A context refusal (a joiner or a middle
+    dot out of place) stays a refusal, and so does a mapping that yields a character the filter refuses
+    (U+00A8 maps to a space plus a combining mark). None means: not a name."""
+    if not isinstance(refusal, idna.InvalidCodepoint):
+        return None
+    try:
+        mapped = idna.uts46_remap(label)
+        if not mapped or mapped.isascii() or not all(c != "." and _hostname_char(c) for c in mapped):
+            return None
+        return "xn--" + mapped.encode("punycode").decode("ascii")
+    except (idna.IDNAError, UnicodeError):
+        return None
 
 
 # The codepoints IDNA 2008 admits only in context (RFC 5892 appendix A): the joiners ZWNJ/ZWJ (CONTEXTJ — a Persian
@@ -489,7 +522,10 @@ def _alabel_label(label):
     try:
         return idna.encode(label, uts46=True).decode("ascii")   # UTS 46 maps case and width first: plain IDNA 2008 refuses an uppercase Ü outright (Bücher.example); the joiners survive (non-transitional)
     except (idna.IDNAError, UnicodeError) as exc:
-        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+        alabel = _wire_alabel(label, exc)
+        if alabel is None:
+            raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+        return alabel
 
 
 def _env_int(name, default):

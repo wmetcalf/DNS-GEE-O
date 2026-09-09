@@ -40,6 +40,10 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertTrue(whois_rdap.valid_hostname(names[4]))
         self.assertEqual(whois_rdap.canonical_hostname(names[3]), whois_rdap.canonical_hostname(names[4]))
         self.assertEqual(whois_rdap.canonical_hostname("xn--ls8h.duckdns.org"), "xn--ls8h.duckdns.org")   # an xn-- label IDNA 2008 refuses (an emoji) stays as it is on the wire: not a reason to void the name
+        self.assertEqual(whois_rdap.canonical_hostname("💩.duckdns.org"), "xn--ls8h.duckdns.org")   # and its Unicode spelling is the SAME name: one canonical form
+        self.assertTrue(whois_rdap.valid_hostname("💩.duckdns.org")); self.assertEqual(whois_rdap._alabel("💩.duckdns.org"), "xn--ls8h.duckdns.org")
+        for bad in ("a b.com", "a\u2028b.com", "a\x01b.com", "x\u200bz.com", "a\u3002b.example", "a\uff0eb.example", "a\u2488b.example"):   # separators, controls, an unlisted format char, a full stop UTS 46 maps to '.': still refused
+            self.assertFalse(whois_rdap.valid_hostname(bad), repr(bad))
         self.assertTrue(whois_rdap.valid_hostname("xn--ls8h.duckdns.org")); self.assertTrue(whois_rdap.valid_hostname("evil.xn--uckdns-9x68a.org"))
         with tempfile.TemporaryDirectory() as d:   # ONE cache key for the two spellings: the second run is a hit, one WHOIS query in all
             cache = os.path.join(d, "c.json"); fake_whois = types.SimpleNamespace(creation_date=None, expiration_date=None, updated_date=None, registrar="R", name_servers=None, emails=None, org=None, address=None, city=None, state=None, country=None, zipcode=None, dnssec=None, status=None, registrant_postal_code=None)
