@@ -156,7 +156,10 @@ seed_dbs() { seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"; seed_db GeoLite2
 # and this syncs it the way a package manager treats a config file: a file the runtime never
 # changed (its hash still matches what the image last provided) follows the new image; a file
 # the refresh rewrote (lolfsaas.json, the PSL) is the volume's and is left alone.
-DATA_DIR="$(dirname "${DNSGEEO_LOLFSAAS_DB:-/app/data/lolfsaas.json}")"   # the SAME definition data_refresh.py uses (dirname of the lolfsaas path): the lock, the sweep and the image sync must cover the directory the refresh actually writes — a separate knob split them
+# the SAME definition data_refresh.py uses — os.path.dirname(lolfsaas_path) or "/app/data" — so the lock,
+# the sweep and the image sync cover the directory the refresh actually writes (a separate knob split
+# them; a bare filename is /app/data there, while `dirname` alone would say "." and aim the sweep at the CWD)
+case "${DNSGEEO_LOLFSAAS_DB:-}" in */*) DATA_DIR="$(dirname "$DNSGEEO_LOLFSAAS_DB")" ;; *) DATA_DIR=/app/data ;; esac
 IMAGE_DATA="${DNSGEEO_IMAGE_DATA_DIR:-/app/data-image}"
 sync_image_data() {
   [ -d "$IMAGE_DATA" ] || return 0
@@ -261,11 +264,17 @@ INIT_PID=$!
 rc=0; wait "$INIT_PID" || rc=$?; INIT_PID=""   # (|| : a non-zero status must not trip set -e before the fallback below)
 if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
   echo "another replica holds the refresh lock: binding the API now, startup work queued in the background" >&2
-  # QUEUED means it happens: keep waiting in LOCK_WAIT slices (each expiry announced above) until
-  # the lock is won — the API is serving meanwhile, and on_signal tree-kills this subshell
-  ( while :; do rc=0; startup_volume_work "$LOCK_WAIT" || rc=$?; [ "$rc" -eq "$LOCK_TIMEOUT_RC" ] || break; done 2>&1 \
-      | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
-  INIT_BG_PID=$!
+  if [ "$LOCK_WAIT" -le 0 ]; then
+    # 0 = "never queue behind a sibling": the work is left to the daily cycle, said once — a retry
+    # loop over an instant non-blocking try would be a silent fork storm for as long as the lock is held
+    echo "warning: DNSGEEO_REFRESH_LOCK_WAIT_S=0: the startup sweep, image sync and initial refresh are not queued; the daily cycle does them" >&2
+  else
+    # QUEUED means it happens: keep waiting in LOCK_WAIT slices (each expiry announced above) until
+    # the lock is won — the API is serving meanwhile, and on_signal tree-kills this subshell
+    ( while :; do rc=0; startup_volume_work "$LOCK_WAIT" || rc=$?; [ "$rc" -eq "$LOCK_TIMEOUT_RC" ] || break; sleep 1; done 2>&1 \
+        | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
+    INIT_BG_PID=$!
+  fi
 fi
 
 for db in "${DNSGEEO_CITY_DB:-}" "${DNSGEEO_ASN_DB:-}"; do
@@ -342,6 +351,7 @@ while kill -0 "$API_PID" 2>/dev/null; do
         sleep 5; kill -9 "$API_PID" 2>/dev/null || true
         wait "$API_PID" 2>/dev/null || true
         cleanup
+        wait_signalled 20   # the refresh tree was TERMed: the same bounded moment as the stop path for its temp removal, before PID 1 exits and the namespace is torn down
         exit 1
       fi
     fi

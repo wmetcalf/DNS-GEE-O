@@ -87,7 +87,6 @@ def download_and_extract(edition_id, license_key, dest_path):
                 break
         if not mmdb_path:
             raise RuntimeError(f"{edition_id} mmdb not found in archive")
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
         # a UNIQUE temp (mkstemp, O_EXCL) — replicas share /app/data, and a PID is no
         # distinguisher: each container's PID namespace hands out the same numbers
         os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)   # a DNSGEEO_*_DB in a not-yet-created subdirectory
