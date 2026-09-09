@@ -124,6 +124,8 @@ def needs_refresh(path, refresh_hours):
     except OSError:
         return True
     age_hours = (time.time() - mtime) / 3600.0
+    if age_hours < 0:   # a FUTURE mtime (a seed stamped by a skewed build host, kept by seed_db's touch -r): not a fresh database, an unknown one
+        return True
     return age_hours >= refresh_hours
 
 

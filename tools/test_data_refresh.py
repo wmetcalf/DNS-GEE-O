@@ -238,3 +238,29 @@ class Round36PslTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeedMtimeTests(unittest.TestCase):
+    def test_seed_db_keeps_the_seeds_age_and_a_future_seed_is_refreshed(self):
+        # serve_all.sh's seed_db copies the mounted GeoLite2 seed into the volume: the copy must carry the SEED's mtime
+        # (geoip_fetch ages a database by mtime; a copy stamped "now" hid a week-old seed for DNSGEEO_GEOIP_REFRESH_HOURS)
+        import subprocess, time
+        from tools import geoip_fetch
+        sh = os.path.join(os.path.dirname(__file__), "serve_all.sh"); src = open(sh).read().splitlines()
+        def block(name):
+            i = next(n for n, l in enumerate(src) if l.startswith(name + "()"))
+            j = next(n for n in range(i + 1, len(src)) if src[n] and not src[n].startswith((" ", "\t", "}")))
+            return "\n".join(src[i:j])
+        with tempfile.TemporaryDirectory() as d:
+            seed = os.path.join(d, "seed"); data = os.path.join(d, "data"); os.makedirs(seed); os.makedirs(data)
+            open(os.path.join(seed, "GeoLite2-City.mmdb"), "wb").write(b"old"); old = time.time() - 7 * 86400
+            os.utime(os.path.join(seed, "GeoLite2-City.mmdb"), (old, old))
+            fns = block("record_image_hash") + "\n" + block("seed_db") + "\n"
+            r = subprocess.run(["sh", "-c", f"GEOIP_SEED_DIR={seed} DATA_DIR={data}\n{fns}\nseed_db GeoLite2-City.mmdb {data}/GeoLite2-City.mmdb"], capture_output=True, text=True, timeout=30)
+            dest = os.path.join(data, "GeoLite2-City.mmdb")
+            self.assertTrue(os.path.isfile(dest), r.stderr)
+            self.assertEqual(int(os.path.getmtime(dest)), int(old))
+            self.assertTrue(geoip_fetch.needs_refresh(dest, 96))   # a week old: refreshed
+            future = time.time() + 30 * 86400; os.utime(dest, (future, future))
+            self.assertTrue(geoip_fetch.needs_refresh(dest, 96))   # a future mtime is not "fresh": refreshed too
+

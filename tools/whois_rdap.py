@@ -547,7 +547,7 @@ def load_cache(path):
         with open(path, "r", encoding="utf-8") as handle:
             import fcntl
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out (where the filesystem locks at all: both sides fall back to unlocked I/O on one that does not, and there a mid-write read can still see a truncated file)
             except OSError as exc:   # a filesystem without flock (some NFS/FUSE mounts): read unlocked rather than read {} and save one entry over the cache
                 print(f"warning: whois cache {path} cannot be locked ({exc}); reading it unlocked", file=sys.stderr)
             return json.load(handle)   # instead of seeing a truncated file, returning {} and saving ONE entry over the whole cache
@@ -571,6 +571,7 @@ def save_cache(path, data):
         # cannot happen, but the file itself can still be rewritten in place — under a lock, so the concurrent
         # helpers that motivated the rename do not interleave, and load_cache takes the shared lock: a reader that
         # lands mid-write waits for the whole file instead of reading a truncated one and saving {} + one entry over it
+        # (on a filesystem that refuses flock both sides go unlocked and that residual returns; a warning says so)
         if not os.path.isfile(path) or not os.access(path, os.W_OK):
             raise
         import fcntl

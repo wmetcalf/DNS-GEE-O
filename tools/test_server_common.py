@@ -833,7 +833,10 @@ class Round36Tests(unittest.TestCase):
                     return real_exec(args, env, timeout)
                 with patch.object(server_common, "_exec_binary", oom):
                     self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)
-                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 500)   # remembered like a hang (a SIGSEGV or the OOM killer persists)
+                    self.assertEqual(killed["n"], 1)
+                    with patch.object(server_common, "_DB_UNAVAILABLE_S", 0.0):   # the window over: judged again, never cached as a verdict
+                        self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}).status_code, 200)
                 self.assertEqual(killed["n"], 2)
             # ... but a failure to run is remembered briefly: N requests behind a wedged binary cost ONE probe per window, not N x 30 s in turn
             with patch.object(server_common, "_config_paths", lambda: [conf]), patch("tools.server_common._run_binary", return_value=b"[]"), \

@@ -267,8 +267,10 @@ def _probe_db(key: str, path: str) -> Optional[str]:
     except OSError as exc:
         raise _ProbeUnavailable(f"the binary could not be probed with it ({exc})", memo=False) from exc
     except subprocess.CalledProcessError as exc:
-        if exc.returncode < 0:   # killed by a signal (the OOM killer, a stop): not the binary's verdict on the file — never cached
-            raise _ProbeUnavailable(f"the probe was killed by signal {-exc.returncode} before it could judge it", memo=False) from exc
+        if exc.returncode < 0:   # killed by a signal: not the binary's verdict on the file, never cached as one — but the causes (a
+            # reader that SIGSEGVs on a truncated MMDB, the OOM killer under cgroup pressure) persist: remembered like a hang,
+            # or the unauthenticated /resolve became one fork-and-die per request
+            raise _ProbeUnavailable(f"the probe was killed by signal {-exc.returncode} before it could judge it", memo=True) from exc
         err = _redact((exc.stderr or b"").decode("utf-8", "replace")).strip().splitlines()
         return f"the binary exits on it (rc={exc.returncode}: {err[-1][:300] if err else 'no diagnostic'})"
     return None
