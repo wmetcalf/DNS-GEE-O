@@ -281,6 +281,34 @@ if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
     ( while :; do rc=0; startup_volume_work "$LOCK_WAIT" || rc=$?; [ "$rc" -eq "$LOCK_TIMEOUT_RC" ] || break; sleep 1; done 2>&1 \
         | while IFS= read -r line; do echo "[startup] $line"; done >&2 ) &
     INIT_BG_PID=$!
+    # BIND AT ONCE is for restarts, where redis already holds the signal sets. On a FIRST-EVER start
+    # redis is empty until the winner's load lands, and a replica answering meanwhile would report
+    # every signal as a clean miss (the engine treats a missing key as "not listed"). So: when
+    # signals are on and redis has never been loaded, wait for the first load — bounded by
+    # LOCK_WAIT, and never when redis cannot be asked (then there is nothing to wait for).
+    if [ "$(bool_or "${DNSGEEO_SIGNALS:-}" 0 DNSGEEO_SIGNALS)" = "1" ]; then
+      SIGNALS_URL="${DNSGEEO_SIGNALS_REDIS:-${DNSGEEO_WHOIS_REDIS_URL:-redis://localhost:6379/0}}"
+      # 0 = loaded, 1 = reachable and empty, 2 = cannot ask (unreachable, no client) — an uncaught error would also be 1
+      signals_loaded() { python -c "
+import sys
+try:
+    import redis
+    r = redis.Redis.from_url('$SIGNALS_URL', socket_timeout=3, socket_connect_timeout=3)
+    loaded = r.exists('signals:last_refresh')
+except Exception:
+    sys.exit(2)
+sys.exit(0 if loaded else 1)" 2>/dev/null; }
+      waited=0; said=""
+      while :; do
+        signals_loaded && rc=0 || rc=$?   # (set -e: the status must be captured in a list)
+        [ "$rc" -eq 0 ] && break          # loaded
+        [ "$rc" -eq 1 ] || break          # 1 = reachable and empty; anything else (unreachable, no client) = cannot know
+        [ -n "$said" ] || { echo "waiting for the first signal load (redis holds no signal sets yet; up to ${LOCK_WAIT}s) before binding the API" >&2; said=1; }
+        kill -0 "$INIT_BG_PID" 2>/dev/null || break   # the queued work ended (or was killed): nothing more will load it now
+        [ "$waited" -lt "$LOCK_WAIT" ] || { echo "warning: no signal load after ${LOCK_WAIT}s; binding the API with empty signal sets" >&2; break; }
+        sleep 5; waited=$((waited + 5))
+      done
+    fi
   fi
 fi
 
@@ -399,5 +427,6 @@ if [ -n "$STOPPING" ]; then
   exit 0
 fi
 echo "error: REST API exited with status $API_RC" >&2
+wait_signalled 20   # the refresh tree was TERMed by cleanup: the same bounded moment as the stop and wedge paths for its temp removal
 [ "$API_RC" -ne 0 ] && exit "$API_RC"
 exit 1
