@@ -101,6 +101,16 @@ def _is_invisible(c: str) -> bool:
     return not c.isascii() and c not in "\u200c\u200d" and unicodedata.category(c).startswith(("Z", "C"))
 
 
+def _joiner_out_of_place(t: str) -> bool:
+    """Every context IDNA gives a joiner (a virama before ZWNJ/ZWJ, joining letters around ZWNJ) is non-ASCII on
+    both sides: a joiner between two ASCII letters (go‌ogle) is never a name, and the binary would resolve and
+    echo it. The helper rules on the full context; this refuses the cheap certainty."""
+    for i, c in enumerate(t):
+        if c in "\u200c\u200d" and (i == 0 or i == len(t) - 1 or t[i - 1].isascii() or t[i + 1].isascii()):
+            return True
+    return False
+
+
 def normalize_domains(domains) -> list:
     """The names AS THE BINARY WILL READ THEM: the list becomes one comma-joined --list argument that the
     binary splits on commas, trims and drops blanks — so validate the split names, not the entries.
@@ -117,7 +127,7 @@ def normalize_domains(domains) -> list:
             t = token.strip()
             if not t:
                 continue
-            if not _DOMAIN_RE.fullmatch(t) or t.startswith("-") or any(_is_invisible(c) for c in t):
+            if not _DOMAIN_RE.fullmatch(t) or t.startswith("-") or any(_is_invisible(c) for c in t) or _joiner_out_of_place(t):
                 raise BadDomain(f"not a domain name: {t[:80]!r}")
             names.append(t)
     if not names:

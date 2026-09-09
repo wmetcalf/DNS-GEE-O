@@ -956,7 +956,7 @@ class Round36Tests(unittest.TestCase):
         for empty in ([","], [",,"], [" , "], ["", ","]):
             with self.assertRaises(server_common.EmptyBatch):
                 nd(empty)
-        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"], ["\u202emoc.live"], ["a\u200bb.com"], ["a\u2028b.com"]):   # a bidi override, a zero-width space, a line separator: reflected verbatim by the binary   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
+        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"], ["\u202emoc.live"], ["a\u200bb.com"], ["a\u2028b.com"], ["go\u200cogle.com"], ["\u200cab.com"]):   # a bidi override, a zero-width space, a line separator: reflected verbatim by the binary   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
             with self.assertRaises(server_common.BadDomain):
                 nd(bad)
         with self.assertRaises(ValueError):   # 5000 NAMES, not 5000 entries: one entry of 6000 names is over

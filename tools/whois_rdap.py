@@ -432,10 +432,10 @@ def valid_hostname(name):
     if not all(_hostname_char(c) for c in name):
         return False
     try:   # a name must have ONE canonical form: what is classified, cached and looked up (see canonical_hostname)
-        canonical_hostname(name)
+        canonical = canonical_hostname(name)
     except ValueError:
         return False
-    return True
+    return len(_alabel(canonical)) <= 253   # the bound DNS applies is on the A-labels (a 17-label CJK name is 70 characters as U-labels and 257 on the wire)
 
 
 def _hostname_char(c):
@@ -475,7 +475,12 @@ def _canonical_label(label):
             return low   # not punycode at all: an ASCII label like any other, kept as it is
         if candidate.isascii():
             return low   # xn--a is NOT the name a: an xn-- label whose decode is ASCII is no IDN, kept as it is
-        return _judge_label(candidate)
+        judged = _judge_label(candidate)
+        if _alabel_label(judged) != low:
+            # the punycode of a NON-canonical string (a ligature ﬁ, which UTS 46 maps to 'fi'): xn--jm6c is not the
+            # name fi, and no registry issues such an A-label — answering for the mapped name described another domain
+            raise ValueError(f"{low} is not the A-label of its own decoded form ({_alabel_label(judged)})")
+        return judged
     if idna is None:   # the stdlib codec is IDNA 2003 (faß.de -> fass.de, another registered name): refuse rather than mis-answer
         raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
     return _judge_label(label)
