@@ -410,12 +410,13 @@ def ddns_providers_by_ns(name_servers):
 def valid_hostname(name):
     """What may reach RDAP, WHOIS and the shared cache key: letters, digits, combining marks (an IDN
     such as उदाहरण.duckdns.org carries vowel signs that are Unicode MARKS, not word characters — a
-    \\w-only rule refused a valid name), '-', '_' and dots, 1..253 characters. The names come from an
+    \\w-only rule refused a valid name), the zero-width joiners IDNA allows in context (نامه‌ای), '-',
+    '_' and dots, 1..253 characters. The names come from an
     unauthenticated /resolve; 'x#y.com' or 'evil.com/../x' would otherwise be interpolated into the
     RDAP URL and the answer cached under the caller's spelling."""
     if not name or len(name) > 253:
         return False
-    return all(c in "._-" or c.isalnum() or unicodedata.category(c).startswith("M") for c in name)
+    return all(c in "._-\u200c\u200d" or c.isalnum() or unicodedata.category(c).startswith("M") for c in name)   # ZWNJ/ZWJ: IDNA CONTEXTJ, valid inside a Persian or Indic label (category Cf, so neither alnum nor a mark)
 
 
 def _env_int(name, default):

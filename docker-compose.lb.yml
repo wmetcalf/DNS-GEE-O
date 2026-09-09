@@ -19,7 +19,7 @@ x-dnsgeeo: &dnsgeeo
     DNSGEEO_DOH: "true"
     # the MCP switch serve_all.sh reads; set DNSGEEO_MCP=0 on the host to run the API alone
     DNSGEEO_MCP: "${DNSGEEO_MCP:-true}"
-    # paired with stop_grace_period below: the drain must stay under docker's stop timeout — set
+    # paired with stop_grace_period above: the drain must stay under docker's stop timeout — set
     # DNSGEEO_STOP_GRACE_PERIOD (docker's own limit, default 30s) in .env alongside it, ~10 s higher
     DNSGEEO_STOP_GRACE_S: "${DNSGEEO_STOP_GRACE_S:-20}"
     DNSGEEO_SIGNALS: "true"
@@ -31,8 +31,8 @@ x-dnsgeeo: &dnsgeeo
     - ./data:/geoip:ro
     # ONE named volume shared by the four replicas: the databases and signal lists are fetched
     # once and kept across recreates instead of four times per `up` (eight concurrent GeoLite2
-    # requests on one license key was how MaxMind throttling reached this stack). Writers land
-    # files under per-process temp names and rename, so concurrent refreshes never tear a file.
+    # requests on one license key was how MaxMind throttling reached this stack). Refreshes take
+    # turns on a lock in the volume and land files by staging-then-rename, so no reader sees a torn file.
     - dnsgeeo-data:/app/data
   depends_on:
     - redis

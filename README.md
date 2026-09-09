@@ -358,7 +358,10 @@ its four replicas, and every refresh — the startup one and the daily one — t
 the GeoLite2 databases are downloaded once per refresh, not four times. Files the image ships in `data/`
 (the hand-maintained `afraid_public_domains.txt`) are synced into the volume at start the way a package
 manager treats a config file: a file the runtime never changed follows a rebuilt image, a file the refresh
-rewrote is the volume's. Leftover download temporaries older than an hour are swept at start. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
+rewrote is the volume's. Leftover download temporaries older than an hour are swept at start. The scraper that
+regenerates `afraid_public_domains.txt` (`tools/scrape_afraid_registry.py`) refuses to write a scrape that stopped
+before the registry's last page and exits 1 — a truncated list would become the next run's shrink baseline —
+unless `--allow-partial` says so. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
 than 1/true/yes/on or 0/false/no/off is logged and takes the default, on); if the MCP server exits, the
 API keeps serving. A `docker stop` exits 0 at any point (the drain stays under docker's stop timeout), including during the startup refresh;
 the API ending on its own exits the container non-zero (its own status, or 1), and an API with a

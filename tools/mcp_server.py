@@ -51,6 +51,19 @@ except ImportError:
 _log = logging.getLogger("dnsgeeo.mcp")
 
 
+class _RefusalIsNotATraceback(logging.Filter):
+    """fastmcp logs every exception a tool raises with a full traceback. A ValueError here is this server's
+    refusal of the CALLER's input, answered to the caller by name — the same input on /resolve is a 400 and
+    zero log lines (measured: 37 lines per refused call on the unauthenticated MCP port, naming this file's
+    paths). Anything that is not a ValueError keeps its traceback."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not (record.exc_info and isinstance(record.exc_info[1], ValueError))
+
+
+logging.getLogger("fastmcp.tools.tool_manager").addFilter(_RefusalIsNotATraceback())
+
+
 def _failed(exc: Exception) -> str:
     """The binary's stderr (or its argv, when it wrote nothing) stays in the server log — it can name
     internal hosts, resolver IPs and paths — exactly as /resolve hides it; the caller on this

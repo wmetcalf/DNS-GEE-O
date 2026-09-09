@@ -236,6 +236,24 @@ class RequestSurfaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fn(domains=["example.com"], dns="https://10.0.0.7:8500/x")
 
+    def test_mcp_refusals_are_not_tracebacks(self):
+        """Through fastmcp's own call path: a refused input is the caller's error, not 37 log lines of traceback."""
+        import asyncio
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        call = mcp_server.app._tool_manager.call_tool
+        with self.assertNoLogs("fastmcp.tools.tool_manager", level="DEBUG"), self.assertRaises(Exception) as ctx:
+            asyncio.run(call("dnsgeeo_resolve", {"domains": ["-evil.com"]}))
+        self.assertIn("-evil.com", str(ctx.exception))   # still named to the caller
+        with self.assertNoLogs("fastmcp.tools.tool_manager", level="DEBUG"), self.assertRaises(Exception):
+            asyncio.run(call("dnsgeeo_resolve", {"domains": "not-a-list"}))   # fastmcp's own argument validation: the caller's too
+        from unittest.mock import patch
+        with patch.object(mcp_server, "normalize_domains", side_effect=TypeError("a bug")), self.assertLogs("fastmcp.tools.tool_manager", level="ERROR") as logs, self.assertRaises(Exception):
+            asyncio.run(call("dnsgeeo_resolve", {"domains": ["example.com"]}))   # a server-side defect (not the tool's own ValueError vocabulary) keeps its traceback
+        self.assertTrue(any(r.exc_info for r in logs.records))
+
 
 class DefaultDnsAndBoundsTests(unittest.TestCase):
     def test_default_dns_reaches_the_binary_and_must_be_allowed(self):

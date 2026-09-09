@@ -59,7 +59,7 @@ _BodyCap = BodyCap            # the cap lives in server_common (the MCP port wea
 
 
 class ResolveRequest(BaseModel):
-    domains: List[str] = Field(..., min_length=1, max_length=MAX_DOMAINS)   # the list becomes ONE argv element (see MAX_DOMAINS_CHARS)
+    domains: List[str] = Field(..., min_length=1, max_length=MAX_DOMAINS)   # the list becomes ONE argv element (see MAX_DOMAINS_BYTES)
     dns: Optional[str] = None
     timeout_ms: Optional[int] = None
     parallel: Optional[int] = None
