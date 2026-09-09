@@ -10,12 +10,12 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import (MAX_BODY_BYTES, BadDomain, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
+    from tools.server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
                                      check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
                                      run_dnsgeeo_psl_private_list)
 except ImportError:
     import server_common
-    from server_common import (MAX_BODY_BYTES, BadDomain, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
+    from server_common import (MAX_BODY_BYTES, BadDomain, BinaryConfigError, BodyCap, EmptyBatch, ResolveTimeout, check_batch, check_dns_allowed,
                                check_doh_compatible, effective_dns, normalize_dns, normalize_domains, run_dnsgeeo,
                                run_dnsgeeo_psl_private_list)
 
@@ -92,12 +92,18 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
     try:
         check_dns_allowed(dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
         check_doh_compatible(dns, req.doh)
+    except BinaryConfigError as exc:   # the guards read the binary's config file: one it refuses is the SERVER's fault, never the caller's
+        _log.error("%s", exc)
+        raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if dns is None:
         try:
             check_dns_allowed(effective_dns(None))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
             check_doh_compatible(effective_dns(None), None)   # ... and be usable under the SERVER's DoH setting
+        except BinaryConfigError as exc:
+            _log.error("%s", exc)
+            raise HTTPException(status_code=500, detail="server misconfigured: the binary's config file is invalid (see the server log)") from exc
         except ValueError as exc:
             _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
             raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not usable (see the server log)") from exc

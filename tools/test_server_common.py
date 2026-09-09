@@ -522,6 +522,29 @@ class Round36Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_common.check_dns_allowed("8.8.8.8:53,1.1.1.1:53")
 
+    def test_a_config_file_the_binary_refuses_is_a_500_not_a_pass(self):
+        c = self._client()
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write("dns=8.8.8.8:53\nthis line has no equals sign\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                with self.assertRaises(server_common.BinaryConfigError):
+                    server_common.default_dns()
+                with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+                    r = c.post("/resolve", json={"domains": ["example.com"]}); rb.assert_not_called()
+                    self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); self.assertNotIn(d, r.text)
+                    r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53"}); self.assertEqual(r.status_code, 500)   # a caller-named dns still consults the file (doh): the server's fault, not a 400
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "dnsgeeo.conf"); open(conf, "w").write("garbage\n")
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                with self.assertRaises(ValueError) as cm:
+                    fn(domains=["example.com"])
+                self.assertIn("config file is invalid", str(cm.exception)); self.assertNotIn(d, str(cm.exception))
+
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):
             self.assertIsNone(server_common.default_dns())

@@ -5,10 +5,10 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
+    from tools.server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                      run_dnsgeeo, run_dnsgeeo_psl_private_list)
 except ImportError:
-    from server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
+    from server_common import (MAX_BODY_BYTES, BinaryConfigError, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns, normalize_domains,
                                run_dnsgeeo, run_dnsgeeo_psl_private_list)
 
 
@@ -79,11 +79,18 @@ def dnsgeeo_resolve(
     if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
     dns = normalize_dns(dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
-    check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
-    check_doh_compatible(dns, doh)
+    try:
+        check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
+        check_doh_compatible(dns, doh)
+    except BinaryConfigError as exc:   # the binary's config file is one it refuses: the server's fault, said generically to the caller
+        _log.error("%s", exc)
+        raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
     if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under DoH
         try:
             check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), None)
+        except BinaryConfigError as exc:
+            _log.error("%s", exc)
+            raise ValueError("server misconfigured: the binary's config file is invalid (see the server log)") from None
         except ValueError as exc:
             # the detail names the SERVER's own resolver (DNSGEEO_DEFAULT_DNS or the config file's dns=): it stays in the log, as /resolve keeps it
             _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)

@@ -3,7 +3,10 @@ set -eu
 START_TS="$(date +%s)"   # when THIS replica started: a forced refresh a sibling finished after this counts for this start wave
 
 API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
-TOOLS="$(cd "$(dirname "$0")" && pwd)"   # the helpers live beside this script: /app/tools in the image, tools/ in a checkout (README's local run) — never a hardcoded /app
+TOOLS="$(cd "$(dirname "$0")" && pwd)"
+# the interpreter: `python` in the image (python:3.12-slim) and in a venv; stock Debian/Ubuntu has only `python3`,
+# and the README's local run failed with exit 127 three times over before this — DNSGEEO_PYTHON overrides
+PY="${DNSGEEO_PYTHON:-}"; [ -n "$PY" ] || { command -v python >/dev/null 2>&1 && PY=python || PY=python3; }   # the helpers live beside this script: /app/tools in the image, tools/ in a checkout (README's local run) — never a hardcoded /app
 . "$TOOLS/probe_host.sh"   # shared with docker's healthcheck (tools/healthcheck.sh)
 PROBE_HOST="$(probe_host "$API_HOST")"
 API_PORT="${DNSGEEO_API_PORT:-8080}"
@@ -235,7 +238,7 @@ locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisi
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
     echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s)…" >&2
   fi
-  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; t="$2"; shift 2; exec python "$t/data_refresh.py" "$@"' sweep-then-refresh "$DATA_DIR" "$TOOLS" "$@" || {
+  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; t="$2"; py="$3"; shift 3; exec "$py" "$t/data_refresh.py" "$@"' sweep-then-refresh "$DATA_DIR" "$TOOLS" "$PY" "$@" || {
     rc=$?
     if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi
@@ -267,8 +270,8 @@ startup_refresh() {  # the initial data_refresh.py run (under the lock); with DN
     force=0; geoip_force=""
   fi
   rc=0
-  if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" python "$TOOLS/data_refresh.py" || rc=$?
-  else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD python "$TOOLS/data_refresh.py" || rc=$?; fi
+  if [ -n "$geoip_force" ]; then DNSGEEO_DATA_FORCE_REFRESH="$force" DNSGEEO_GEOIP_FORCE_DOWNLOAD="$geoip_force" "$PY" "$TOOLS/data_refresh.py" || rc=$?
+  else DNSGEEO_DATA_FORCE_REFRESH="$force" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD "$PY" "$TOOLS/data_refresh.py" || rc=$?; fi
   [ "$rc" -eq 0 ] || echo "warning: initial data refresh failed (status $rc); continuing" >&2
   # the marker exists to stop the GeoLite2 burst: a forced run that COMPLETED (0 = whole, 2 = lost lists, 3 = GeoLite2
   # not refreshed) counts for the wave. A GeoLite2 failure is usually deterministic (a bad or expired MaxMind key): forcing
@@ -314,7 +317,7 @@ if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
     if [ "$(bool_or "${DNSGEEO_SIGNALS:-}" 0 DNSGEEO_SIGNALS)" = "1" ]; then   # the same spellings server_common.env_bool takes: a spelling that arms this gate turns signals on
       SIGNALS_URL="${DNSGEEO_SIGNALS_REDIS:-${DNSGEEO_WHOIS_REDIS_URL:-redis://localhost:6379/0}}"
       # 0 = loaded, 1 = reachable and empty, 2 = cannot ask (unreachable, no client) — an uncaught error would also be 1
-      signals_loaded() { SIGNALS_URL="$SIGNALS_URL" python -c "
+      signals_loaded() { SIGNALS_URL="$SIGNALS_URL" "$PY" -c "
 import os, sys
 try:
     import redis
@@ -349,13 +352,13 @@ for db in "${DNSGEEO_CITY_DB:-}" "${DNSGEEO_ASN_DB:-}"; do
   [ -n "$db" ] && [ ! -f "$db" ] && echo "warning: GeoIP database not found at $db — geo/ASN enrichment will be empty (put the .mmdb files in ./data, or set MAXMIND_LICENSE_KEY for the auto-download)" >&2
 done
 
-python -m uvicorn tools.api_server:app --host "$API_HOST" --port "$API_PORT" &
+"$PY" -m uvicorn tools.api_server:app --host "$API_HOST" --port "$API_PORT" &
 API_PID=$!
 
 # The MCP server is optional (DNSGEEO_MCP=0 disables it). If it dies, the REST API stays up:
 # the API is this container's liveness, the MCP is a convenience.
 if [ "$MCP_ENABLED" = "1" ]; then
-  python "$TOOLS/mcp_server.py" --host "$MCP_HOST" --port "$MCP_PORT" &
+  "$PY" "$TOOLS/mcp_server.py" --host "$MCP_HOST" --port "$MCP_PORT" &
   MCP_PID=$!
 fi
 
@@ -391,7 +394,7 @@ PROBE_TIMEOUT=5   # /health/deep answers from bookkeeping on the event loop; it 
 # until it returns, and a probe that is timing out (5 s) plus the stop drain would overrun
 # docker's 10 s stop timeout — the SIGKILL/137 this script exists to avoid
 probe() {
-  python -c "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://$PROBE_HOST:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
+  "$PY" -c "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://$PROBE_HOST:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
   PROBE_PID=$!; wait "$PROBE_PID"; rc=$?; PROBE_PID=""; return "$rc"
 }
 PROBE_PID=""

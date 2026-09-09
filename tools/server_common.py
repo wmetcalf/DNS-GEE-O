@@ -75,6 +75,12 @@ MAX_DOMAINS = 5000            # the whole list is ONE argv element: Linux caps a
 MAX_DOMAINS_BYTES = 100_000   # counted in UTF-8 BYTES, which is what execve counts (an IDN costs up to 4 per character)
 
 
+class BinaryConfigError(RuntimeError):
+    """The binary's own config file is one it refuses to start on (a line without '=', an unreadable
+    file): config_loader.go exits 1. The guards must not read past it as if it were fine — every
+    request would be a generic 500 while /health stayed green — so this is 'server misconfigured'."""
+
+
 class EmptyBatch(ValueError):
     """The list carries no name at all: the caller's error (400 on REST), never the binary's."""
 
@@ -152,13 +158,17 @@ def _binary_config(key: str) -> Optional[str]:
         try:
             with open(path, encoding="utf-8", errors="replace", newline="") as fh:
                 lines = [ln[:-1] if ln.endswith("\r") else ln for ln in fh.read().split("\n")]   # bufio.ScanLines: '\n' only, one trailing '\r' dropped (splitlines() would also break on \r, \v, \f, U+2028…)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:   # exists but unreadable: the binary exits 1 on it, so the guards must not read past it
+            raise BinaryConfigError(f"the binary's config file {path} cannot be read ({exc.strerror}); the binary refuses to start on it") from exc
         found = None
-        for line in lines:   # the first file that exists is the ONLY one read, as the binary does
+        for n, line in enumerate(lines, 1):   # the first file that exists is the ONLY one read, as the binary does
             line = line.strip()
-            if not line or line[0] in "#;" or "=" not in line:
+            if not line or line[0] in "#;":
                 continue
+            if "=" not in line:   # config_loader.go: "invalid config line N" -> exit 1
+                raise BinaryConfigError(f"the binary's config file {path} line {n} has no '='; the binary refuses to start on it")
             k, value = line.split("=", 1)
             if k.strip().lower().replace("_", "-") == key:
                 v = value.strip()

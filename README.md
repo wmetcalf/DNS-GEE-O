@@ -413,7 +413,7 @@ Environment variables:
 Start locally:
 
 ```bash
-python -m tools.api_server
+python3 -m tools.api_server
 ```
 
 Example request:
@@ -443,7 +443,7 @@ curl -s http://localhost:8080/resolve \
 Start locally:
 
 ```bash
-python -m tools.mcp_server
+python3 -m tools.mcp_server
 ```
 
 Start both in one process (API + MCP):
