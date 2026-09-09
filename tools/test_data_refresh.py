@@ -270,6 +270,28 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(open(dest).read(), "good.example\n")   # the volume's good list survives
         srv.shutdown()
 
+    def test_a_trickled_chunk_size_line_cannot_outlive_the_budget(self):
+        # a chunked body whose chunk-size line never ends, one hex digit per 0.2 s: read1() sat inside http.client
+        # for as long as the peer kept it up (20 s past a 2 s budget measured), holding the refresh lock
+        import http.server, threading, time
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+                self.wfile.write(b"5\r\nhello\r\n"); self.wfile.flush()
+                for _ in range(60):
+                    try: self.wfile.write(b"1"); self.wfile.flush()
+                    except OSError: return
+                    time.sleep(0.2)
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}):
+                data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest); elapsed = time.monotonic() - t0
+            self.assertFalse(ok); self.assertLess(elapsed, 4.0, f"the budget did not end the read: {elapsed:.1f}s")   # 1 s budget + the 1 s floor, not the peer's 12 s
+            self.assertEqual(open(dest).read(), "good.example\n")
+        srv.shutdown()
+
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
         class H(http.server.BaseHTTPRequestHandler):

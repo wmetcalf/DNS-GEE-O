@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
+import http.client
 import os
+import socket
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -13,6 +16,38 @@ ASN_EDITION = "GeoLite2-ASN"
 
 def log(msg):
     sys.stderr.write(msg + "\n")
+
+
+class hard_deadline:
+    """A watchdog that SHUTS the response's socket one second after the wall-clock budget. The budget was
+    only checked after read1() returned, and read1() can sit inside http.client for as long as the peer
+    keeps a chunk-size line alive — a socket timeout bounds each recv, not the trickle (one byte per
+    0.5 s held a 2 s budget for 20 s in the test, indefinitely in principle) — so the only hard stop is
+    to end the connection from outside the read. Nothing to do when the response has no socket underneath
+    (a test double). `fired` says the watchdog, not the peer, ended the read."""
+
+    def __init__(self, response, deadline):
+        self.sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+        self.delay = max(0.0, deadline - time.monotonic()) + 1.0
+        self.fired = False
+        self.timer = None
+
+    def _cut(self):
+        self.fired = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        if self.sock is not None:
+            self.timer = threading.Timer(self.delay, self._cut); self.timer.daemon = True; self.timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.timer is not None:
+            self.timer.cancel()
+        return False
 
 
 def download_total_budget() -> int:
@@ -71,17 +106,23 @@ def download_and_extract(edition_id, license_key, dest_path):
             declared = response.getheader("Content-Length")
             expected = declared_length(declared, url)
             total = 0
-            while True:
-                buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
-                if not buf:
-                    break
-                out_file.write(buf)
-                total += len(buf)
-                if time.monotonic() > deadline:
-                    more = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
-                    if more:
-                        raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget")
-                    break
+            with hard_deadline(response, deadline) as watchdog:
+                try:
+                    while True:
+                        buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
+                        if not buf:
+                            break
+                        out_file.write(buf)
+                        total += len(buf)
+                        if time.monotonic() > deadline:
+                            more = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
+                            if more:
+                                raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget")
+                            break
+                except (OSError, http.client.HTTPException):   # the watchdog's shutdown surfaces as IncompleteRead / a closed socket
+                    if watchdog.fired:
+                        raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut") from None
+                    raise
             if expected is not None and total != expected:
                 raise IOError(f"truncated {edition_id} archive: {total} of {expected} bytes")
         with tarfile.open(archive_path, "r:gz") as tar:
