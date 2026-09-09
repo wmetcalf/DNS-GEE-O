@@ -617,14 +617,21 @@ class Round36Tests(unittest.TestCase):
                         self.assertIn("config file is invalid", str(cm.exception)); rd.assert_not_called()
                 except ImportError:
                     pass
-            # applyConfigValues' refusals: a boolean spelt yes/on, a non-integer number, a line past bufio's 64 KiB token
-            for text in ("dns=8.8.8.8:53\nwhois=yes\n", "check-malicious=on\n", "whois-workers=eight\n", "db-update-hours=x\n", "dns=" + "a" * (65 * 1024) + "\n"):
-                open(conf, "w").write(text)
+            # applyConfigValues' refusals: a boolean spelt yes/on, a non-integer / non-ASCII / out-of-range number, a negative
+            # db-update-hours, a line AT bufio's 64 KiB token (65536 bytes, '\r' included) — on the LAST occurrence of a key only
+            os.environ.pop("DNSGEEO_DOH", None); os.environ.pop("DNSGEEO_SIGNALS", None)
+            for text in ("dns=8.8.8.8:53\nwhois=yes\n", "check-malicious=on\n", "whois-workers=eight\n", "db-update-hours=x\n", "db-update-hours=-1\n",
+                         "parallel=\u0663\n", "parallel=9999999999999999999999\n", "doh=true\ndoh=yes\n", "dns=" + "a" * 65532 + "\n", "dns=" + "a" * 65531 + "\r\n"):
+                open(conf, "w", newline="").write(text)
                 with patch.object(server_common, "_config_paths", lambda: [conf]):
                     with self.assertRaises(server_common.BinaryConfigError, msg=text[:30]):
                         server_common.check_binary_config()
-            open(conf, "w").write("dns=8.8.8.8:53\nwhois=True\ntimeout-ms=+2000\n")   # strconv accepts these
-            with patch.object(server_common, "_config_paths", lambda: [conf]):
+            for text in ("dns=8.8.8.8:53\nwhois=True\ntimeout-ms=+2000\n", "doh=yes\ndoh=true\n", "timeout-ms=abc\ntimeout-ms=2000\n", "dns=" + "a" * 65531 + "\n"):   # strconv accepts these; the last line wins; 65535 bytes scans
+                open(conf, "w", newline="").write(text)
+                with patch.object(server_common, "_config_paths", lambda: [conf]):
+                    server_common.check_binary_config()
+            open(conf, "w").write("dns=8.8.8.8:53\ndoh=yes\n")   # dead text under the composes' DNSGEEO_DOH: the binary is handed --doh and never reads the line
+            with patch.object(server_common, "_config_paths", lambda: [conf]), patch.dict(os.environ, {"DNSGEEO_DOH": "true"}):
                 server_common.check_binary_config()
 
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):

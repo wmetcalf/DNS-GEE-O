@@ -166,15 +166,16 @@ def _binary_config(key: str) -> Optional[str]:
     for path in _config_paths():
         try:
             with open(path, encoding="utf-8", errors="replace", newline="") as fh:
-                lines = [ln[:-1] if ln.endswith("\r") else ln for ln in fh.read().split("\n")]   # bufio.ScanLines: '\n' only, one trailing '\r' dropped (splitlines() would also break on \r, \v, \f, U+2028…)
+                raw_lines = fh.read().split("\n")   # bufio.ScanLines: '\n' only (splitlines() would also break on \r, \v, \f, U+2028…)
         except FileNotFoundError:
             continue
         except OSError as exc:   # exists but unreadable: the binary exits 1 on it, so the guards must not read past it
             raise BinaryConfigError(f"the binary's config file {path} cannot be read ({exc.strerror}); the binary refuses to start on it") from exc
-        found = None
-        for n, line in enumerate(lines, 1):   # the first file that exists is the ONLY one read, as the binary does
-            if len(line.encode("utf-8", "surrogateescape")) > _SCAN_TOKEN_MAX:
+        last: dict = {}   # canonical key -> (line number, value): parseConfig is a MAP, so only the LAST occurrence of a key is ever parsed
+        for n, raw in enumerate(raw_lines, 1):   # the first file that exists is the ONLY one read, as the binary does
+            if len(raw.encode("utf-8", "surrogateescape")) >= _SCAN_TOKEN_MAX:   # the scanner's buffer fills at 65536 bytes with no '\n' in it, '\r' included
                 raise BinaryConfigError(f"the binary's config file {path} line {n} is longer than bufio.Scanner's 64 KiB token; the binary refuses to start on it")
+            line = raw[:-1] if raw.endswith("\r") else raw   # one trailing '\r' dropped, as ScanLines does
             line = line.strip()
             if not line or line[0] in "#;":
                 continue
@@ -187,22 +188,30 @@ def _binary_config(key: str) -> Optional[str]:
             v = value.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                 v = v[1:-1]
-            v = v.strip()
+            last[ck] = (n, v.strip())   # LAST occurrence wins (an appended override line corrects an earlier one — and is the only one validated)
+        for ck, (n, v) in last.items():   # applyConfigValues' refusals, on the value the binary will actually parse
             if ck in _CONFIG_BOOL_KEYS and v not in _GO_BOOLS:
+                # doh= / signals= are parsed only when no --doh / --signals flag is passed (applyConfigValues gates on the
+                # flag): run_dnsgeeo always passes the flag when DNSGEEO_DOH / DNSGEEO_SIGNALS is set (the composes set both),
+                # so the line is dead text for the API then — refusing it took a working stack down
+                if ck in ("doh", "signals") and os.environ.get("DNSGEEO_" + ck.upper(), "").strip():
+                    continue
                 raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a boolean (true/false, as strconv.ParseBool reads it — not yes/on); the binary refuses to start on it")
-            if ck in _CONFIG_INT_KEYS and not re.fullmatch(r"[+-]?\d+", v):
-                raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a whole number; the binary refuses to start on it")
-            if ck == key:
-                found = v   # LAST occurrence wins, as parseConfig's map assignment does (an appended override line)
-        return found
+            if ck in _CONFIG_INT_KEYS:
+                if not re.fullmatch(r"[+-]?[0-9]+", v) or not (-(1 << 63) <= int(v) < (1 << 63)):   # strconv.Atoi: ASCII digits, int64 range
+                    raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a whole number; the binary refuses to start on it")
+                if ck == "db-update-hours" and int(v) < 0:   # main.go: "--db-update-hours cannot be negative" -> exit 2
+                    raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} cannot be negative; the binary refuses to start on it")
+        return last.get(key, (None, None))[1]
     return None
 
 
 def check_binary_config() -> None:
     """Refuse a request up front when the binary's config file is one it will exit on: _binary_config
-    walks the whole file (both of config_loader.go's refusals) whatever key is asked, so one read is the
-    check. Called at the top of both surfaces — the guards read the file only incidentally (a request
-    naming dns AND doh consulted it nowhere and got the generic 500 from a doomed binary)."""
+    walks the whole file (the loader's refusals AND applyConfigValues' type refusals) whatever key is
+    asked, so one read is the check. Called at the top of both surfaces — the guards read the file only
+    incidentally (a request naming dns AND doh consulted it nowhere and got the generic 500 from a doomed
+    binary)."""
     _binary_config("dns")
 
 
