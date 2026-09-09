@@ -59,6 +59,7 @@ def _copy_with_deadline(response, out, url, chunk=1 << 20):
     abandoned)."""
     deadline = time.monotonic() + download_total_budget()
     declared = response.getheader("Content-Length") if hasattr(response, "getheader") else None
+    declared = declared.strip() if declared else None   # http.client keeps a header's trailing whitespace: "100 " is a valid length
     expected = int(declared) if declared and declared.isdigit() else None
     total = 0
     while True:

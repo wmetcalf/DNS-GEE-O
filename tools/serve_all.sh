@@ -2,6 +2,13 @@
 set -eu
 
 API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
+case "$API_HOST" in   # where the container's own probe reaches the API it bound: a listener that excludes 127.0.0.1 is not a dead one
+  ""|0.0.0.0) PROBE_HOST=127.0.0.1 ;;
+  ::|"[::]") PROBE_HOST="[::1]" ;;
+  \[*) PROBE_HOST="$API_HOST" ;;
+  *:*) PROBE_HOST="[$API_HOST]" ;;   # an IPv6 literal, bracketed for the URL
+  *) PROBE_HOST="$API_HOST" ;;
+esac
 API_PORT="${DNSGEEO_API_PORT:-8080}"
 MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
@@ -141,8 +148,7 @@ seed_db() {
     echo "warning: could not seed $2 from $GEOIP_SEED_DIR/$1 (is $(dirname "$2") writable?)" >&2
   fi
 }
-seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"
-seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"
+seed_dbs() { seed_db GeoLite2-City.mmdb "${DNSGEEO_CITY_DB:-}"; seed_db GeoLite2-ASN.mmdb "${DNSGEEO_ASN_DB:-}"; }   # called under the refresh lock (startup_volume_work): a seed judged newer than the volume's copy must not land on top of a sibling's fresh download
 
 # /app/data is a VOLUME, so it shadows the image's own /app/data forever after the first `up`:
 # a hand-maintained file such as afraid_public_domains.txt, committed and rebuilt into the
@@ -242,11 +248,11 @@ startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); run
       else
         flock -n 9 || exit "$LOCK_TIMEOUT_RC"
       fi
-      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
+      sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs
       if [ "$SKIP" != "1" ]; then DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2; fi
       exit 0 ) 9>>"$REFRESH_LOCK"
   else
-    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data
+    sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs
     if [ "$SKIP" != "1" ]; then DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2; fi
   fi
 }
@@ -309,7 +315,7 @@ PROBE_TIMEOUT=5   # /health/deep answers from bookkeeping on the event loop; it 
 # until it returns, and a probe that is timing out (5 s) plus the stop drain would overrun
 # docker's 10 s stop timeout — the SIGKILL/137 this script exists to avoid
 probe() {
-  python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
+  python -c "import urllib.request; urllib.request.urlopen('http://$PROBE_HOST:$API_PORT/health/deep', timeout=$PROBE_TIMEOUT)" 2>/dev/null &
   PROBE_PID=$!; wait "$PROBE_PID"; rc=$?; PROBE_PID=""; return "$rc"
 }
 PROBE_PID=""
