@@ -85,7 +85,7 @@ def download_and_extract(edition_id, license_key, dest_path):
             if expected is not None and total != expected:
                 raise IOError(f"truncated {edition_id} archive: {total} of {expected} bytes")
         with tarfile.open(archive_path, "r:gz") as tar:
-            tar.extractall(tmpdir)
+            tar.extractall(tmpdir, filter="data")   # never a member outside tmpdir (this runs as root beside the shared volume)
         mmdb_path = None
         for root, _, files in os.walk(tmpdir):
             for name in files:

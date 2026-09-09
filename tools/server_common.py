@@ -63,6 +63,35 @@ def effective_dns(requested: Optional[str]) -> Optional[str]:
     return requested or default_dns()
 
 
+DOH_MAPPED = {"8.8.8.8:53", "8.8.4.4:53", "9.9.9.9:53"}   # the only host:port entries the binary can turn into a DoH endpoint (transport.go dohServerMap)
+MAX_DOMAINS = 5000            # the whole list is ONE argv element: Linux caps a single argv string at 128 KiB
+MAX_DOMAINS_BYTES = 100_000   # counted in UTF-8 BYTES, which is what execve counts (an IDN costs up to 4 per character)
+
+
+def check_batch(domains) -> None:
+    """Raise ValueError when the domains list could not become one argv element."""
+    if len(domains) > MAX_DOMAINS:
+        raise ValueError(f"domains list too large: at most {MAX_DOMAINS} names per request")
+    if sum(len(str(d).encode("utf-8")) for d in domains) + len(domains) > MAX_DOMAINS_BYTES:
+        raise ValueError(f"domains list too large: at most {MAX_DOMAINS_BYTES} bytes of names per request (the list is one argument to the binary)")
+
+
+def doh_effective(doh: Optional[bool]) -> bool:
+    return doh if doh is not None else env_bool("DNSGEEO_DOH")
+
+
+def check_doh_compatible(dns: Optional[str], doh: Optional[bool]) -> None:
+    """Under DoH the binary accepts only https:// endpoints or the three IPs it can map; anything
+    else makes it exit 2 on EVERY run (the composes set DNSGEEO_DOH=true, so a plain internal
+    resolver as DNSGEEO_DEFAULT_DNS would fail every request while /health stayed green)."""
+    if not dns or not doh_effective(doh):
+        return
+    for entry in dns.split(","):
+        e = _norm_dns(entry)
+        if e and not e.startswith("https://") and e not in DOH_MAPPED:
+            raise ValueError(f"dns server {entry.strip()!r} cannot be used with DoH: give an https:// DoH URL, or 8.8.8.8/8.8.4.4/9.9.9.9, or turn DoH off")
+
+
 def check_dns_allowed(dns: Optional[str]) -> None:
     """Raise ValueError naming the first resolver a request asked for that is not on the allowlist."""
     if not dns:

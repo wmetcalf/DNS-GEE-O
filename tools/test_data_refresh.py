@@ -78,3 +78,30 @@ class ContentLengthTests(unittest.TestCase):
         self.assertIsNone(geoip_fetch.declared_length(None, "u"))
         with self.assertRaises(OSError):
             geoip_fetch.declared_length("100, 200", "u")
+
+
+class TarFilterTests(unittest.TestCase):
+    def test_archive_member_cannot_escape(self):
+        """The MaxMind archive is extracted with filter="data": a member outside the temp dir is refused."""
+        import io, tarfile, os, tempfile, unittest.mock
+        from tools import geoip_fetch
+        b = io.BytesIO(); t = tarfile.open(fileobj=b, mode="w:gz")
+        for name, data in (("../escaped.txt", b"pwn"), ("GeoLite2-City_20260101/GeoLite2-City.mmdb", b"\x00" * 8)):
+            ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+        t.close(); raw = b.getvalue()
+        class R:
+            def __init__(s): s.b = io.BytesIO(raw)
+            def read(s, n=-1): return s.b.read(n)
+            def read1(s, n=-1): return s.b.read(n)
+            def getheader(s, k): return None
+            def __enter__(s): return s
+            def __exit__(s, *a): pass
+        cwd = os.getcwd(); d = tempfile.mkdtemp(); os.chdir(d)
+        try:
+            with unittest.mock.patch.object(geoip_fetch.urllib.request, "urlopen", lambda *a, **k: R()):
+                with self.assertRaises(Exception):   # the escaping member is REFUSED (tarfile.OutsideDestinationError surfaces as a failed refresh)
+                    geoip_fetch.download_and_extract("GeoLite2-City", "k", os.path.join(d, "out", "city.mmdb"))
+            found = [os.path.join(r, f) for base in (d, tempfile.gettempdir()) for r, _, fs in os.walk(base) for f in fs if f == "escaped.txt"]
+            self.assertEqual(found, [], found)
+        finally:
+            os.chdir(cwd)

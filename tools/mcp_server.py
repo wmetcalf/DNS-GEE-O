@@ -4,9 +4,11 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import check_dns_allowed, effective_dns, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from tools.server_common import (check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
+                                     run_dnsgeeo, run_dnsgeeo_psl_private_list)
 except ImportError:
-    from server_common import check_dns_allowed, effective_dns, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from server_common import (check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
+                               run_dnsgeeo, run_dnsgeeo_psl_private_list)
 
 
 # STATELESS streamable HTTP: a session bound to one replica cannot be balanced (the lb's ip_hash
@@ -65,8 +67,13 @@ def dnsgeeo_resolve(
     if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
     check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
-    if len(domains) > 5000 or sum(len(d) for d in domains) + len(domains) > 100_000:
-        raise ValueError("domains list too large: at most 5000 names / 100000 characters per call (the list is one argv element)")
+    check_doh_compatible(dns, doh)
+    if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under DoH
+        try:
+            check_dns_allowed(effective_dns(None)); check_doh_compatible(effective_dns(None), doh)
+        except ValueError as exc:
+            raise ValueError(f"server misconfigured: the default resolver is not usable ({exc})") from exc
+    check_batch(domains)
     results = run_dnsgeeo(
         domains=domains,
         dns=dns,

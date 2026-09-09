@@ -265,5 +265,58 @@ class UnkillableChildTests(unittest.TestCase):
             os.environ.pop("DNSGEEO_RESOLVE_TIMEOUT_S")
 
 
+class Round34Tests(unittest.TestCase):
+    def _client(self):
+        try:
+            from fastapi.testclient import TestClient
+            from tools.api_server import app
+            return TestClient(app, raise_server_exceptions=False)
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"fastapi test client unavailable: {exc}")
+
+    def test_api_refuses_an_off_list_default(self):
+        from unittest.mock import patch
+        c = self._client(); os.environ["DNSGEEO_ALLOWED_DNS"] = "9.9.9.9:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.7:53"
+        try:
+            with patch("tools.server_common._run_binary", return_value=b"[]"):
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 500)
+        finally:
+            os.environ.pop("DNSGEEO_ALLOWED_DNS"); os.environ.pop("DNSGEEO_DEFAULT_DNS")
+
+    def test_default_must_be_doh_capable_under_doh(self):
+        from unittest.mock import patch
+        c = self._client(); os.environ["DNSGEEO_DOH"] = "true"; os.environ["DNSGEEO_ALLOWED_DNS"] = "10.0.0.53:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.53:53"
+        try:
+            with patch("tools.server_common._run_binary", return_value=b"[]"):
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"]}).status_code, 500)
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "10.0.0.53:53"}).status_code, 400)
+                self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": "10.0.0.53:53", "doh": False}).status_code, 200)
+        finally:
+            for k in ("DNSGEEO_DOH", "DNSGEEO_ALLOWED_DNS", "DNSGEEO_DEFAULT_DNS"): os.environ.pop(k)
+
+    def test_batch_bound_counts_bytes(self):
+        from unittest.mock import patch
+        c = self._client(); big = "\U0001F600" * 24999 + ".com"
+        with patch("tools.server_common._run_binary", return_value=b"[]"):
+            self.assertEqual(c.post("/resolve", json={"domains": [big] * 3}).status_code, 413)   # 75k characters, 300k bytes
+
+    def test_body_cap(self):
+        c = self._client()
+        self.assertEqual(c.post("/resolve", content=b'{"domains":["' + b"a" * (2 << 20) + b'.com"]}', headers={"content-type": "application/json"}).status_code, 413)
+
+    def test_mcp_default_is_checked_too(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        os.environ["DNSGEEO_ALLOWED_DNS"] = "9.9.9.9:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.7:53"
+        try:
+            with self.assertRaises(ValueError):
+                fn(domains=["example.com"])
+        finally:
+            os.environ.pop("DNSGEEO_ALLOWED_DNS"); os.environ.pop("DNSGEEO_DEFAULT_DNS")
+
+
 if __name__ == "__main__":
     unittest.main()

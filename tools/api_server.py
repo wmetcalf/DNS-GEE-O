@@ -10,14 +10,16 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import ResolveTimeout, check_dns_allowed, effective_dns, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from tools.server_common import (ResolveTimeout, check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
+                                     run_dnsgeeo, run_dnsgeeo_psl_private_list)
 except ImportError:
     import server_common
-    from server_common import ResolveTimeout, check_dns_allowed, effective_dns, run_dnsgeeo, run_dnsgeeo_psl_private_list
+    from server_common import (ResolveTimeout, check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
+                               run_dnsgeeo, run_dnsgeeo_psl_private_list)
 
 
-MAX_DOMAINS = 5000            # the whole list is one --list argument: Linux caps a single argv string at 128 KiB
-MAX_DOMAINS_CHARS = 100_000   # (a caller would otherwise get a bare 500 for an oversized batch)
+MAX_DOMAINS = 5000            # (server_common.check_batch holds the byte bound: the list is one --list argument)
+MAX_BODY_BYTES = 1 << 20      # a request body is buffered and parsed BEFORE any bound below can run: cap it first
 
 
 class ResolveRequest(BaseModel):
@@ -36,6 +38,38 @@ class ResolveRequest(BaseModel):
 
 
 app = FastAPI(title="DNS-GEE-O API", version="1.0.0")
+
+
+class _BodyCap:
+    """ASGI wrapper: refuse a body over MAX_BODY_BYTES before it is buffered — by Content-Length when
+    declared, else by counting the chunks as they arrive (the API port is unauthenticated)."""
+
+    def __init__(self, inner, cap: int) -> None:
+        self.inner, self.cap = inner, cap
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        for k, v in scope.get("headers") or []:
+            if k == b"content-length" and v.isdigit() and int(v) > self.cap:
+                return await self._reject(send)
+        seen = 0
+
+        async def counting_receive():
+            nonlocal seen
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > self.cap:
+                    raise RuntimeError("request body over MAX_BODY_BYTES")   # aborts the request before more is buffered
+            return msg
+        return await self.inner(scope, counting_receive, send)
+
+    async def _reject(self, send):
+        body = b'{"detail":"request body too large"}'
+        await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
 
 
 @app.get("/health")
@@ -77,17 +111,22 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         # server-configured only (DNSGEEO_CITY_DB / DNSGEEO_ASN_DB): a caller-supplied path was a
         # filesystem-existence oracle (an existing file -> the binary's DB error -> 500; a missing one -> 200)
         raise HTTPException(status_code=400, detail="city_db/asn_db are server-configured; they cannot be set per request")
-    if sum(len(d) for d in req.domains) + len(req.domains) > MAX_DOMAINS_CHARS:
-        raise HTTPException(status_code=413, detail=f"domains list too large: at most {MAX_DOMAINS} names / {MAX_DOMAINS_CHARS} characters per request")
+    try:
+        check_batch(req.domains)   # BYTES, as execve counts them
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     try:
         check_dns_allowed(req.dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
+        check_doh_compatible(req.dns, req.doh)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    try:
-        check_dns_allowed(effective_dns(req.dns))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
-    except ValueError as exc:
-        _log.error("DNSGEEO_DEFAULT_DNS is not on the allowlist: %s", exc)
-        raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not on the allowlist (see the server log)") from exc
+    if req.dns is None:
+        try:
+            check_dns_allowed(effective_dns(None))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
+            check_doh_compatible(effective_dns(None), req.doh)   # ... and be usable under the effective DoH setting
+        except ValueError as exc:
+            _log.error("DNSGEEO_DEFAULT_DNS is unusable: %s", exc)
+            raise HTTPException(status_code=500, detail="server misconfigured: the default resolver is not usable (see the server log)") from exc
     try:
         results = run_dnsgeeo(
             domains=req.domains,
@@ -122,6 +161,10 @@ def psl_private_list() -> Dict[str, Any]:
         _log.error("psl-private-list failed: %s", exc)
         raise HTTPException(status_code=500, detail="dnsgeeo failed; see the server log") from exc
     return {"results": entries}
+
+
+_inner_app = app
+app = _BodyCap(_inner_app, MAX_BODY_BYTES)   # what uvicorn serves; the routes above were registered on _inner_app
 
 
 if __name__ == "__main__":
