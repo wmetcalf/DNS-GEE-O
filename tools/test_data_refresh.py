@@ -2,7 +2,9 @@ import pathlib
 import sys
 import tempfile
 import textwrap
+import os
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -105,3 +107,98 @@ class TarFilterTests(unittest.TestCase):
             self.assertEqual(found, [], found)
         finally:
             os.chdir(cwd)
+
+
+class _FakePipe:
+    def __init__(self, r):
+        self.r, self.ops = r, []
+
+    def __getattr__(self, name):
+        def op(*a, **k):
+            self.ops.append((name, a, k)); return self
+        return op
+
+    def execute(self):
+        for name, a, k in self.ops:
+            d = self.r.d
+            if name == "delete":
+                for key in a: d.pop(key, None)
+            elif name == "hset":
+                d.setdefault(a[0], {})[a[1]] = a[2]
+            elif name == "sadd":
+                d.setdefault(a[0], set()).update(a[1:])
+            elif name == "zadd":
+                d.setdefault(a[0], {}).update(a[1])
+            elif name == "rename":
+                d[a[1]] = d.pop(a[0])
+        self.ops = []
+        return []
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.d = {}
+
+    def ping(self): return True
+    def pipeline(self, transaction=True): return _FakePipe(self)
+    def exists(self, k): return 1 if k in self.d else 0
+    def set(self, k, v): self.d[k] = v
+    def delete(self, *ks):
+        for k in ks: self.d.pop(k, None)
+
+
+class Round35RefreshTests(unittest.TestCase):
+    def _refresh(self, data_dir, lol, psl):
+        import sys, types
+        fake = _FakeRedis()
+        mod = types.SimpleNamespace(from_url=lambda url: fake)
+        with patch.dict(sys.modules, {"redis": mod}), patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "1"}):
+            data_refresh.FAILURES.clear()
+            data_refresh.refresh_signals("redis://x", "top-1m", data_dir, 24, lol, psl)
+        return fake
+
+    def test_psl_owner_is_not_the_submitter(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "psl.dat")
+            open(p, "w").write("// ===BEGIN PRIVATE DOMAINS===\n// A2 Hosting : https://www.a2hosting.com\n// Submitted by Tyler Hall <sysadmin@a2hosting.com>\na2hosted.com\n")
+            self.assertEqual(dict(data_refresh.iter_psl_private_entries(p)), {"a2hosted.com": "A2 Hosting"})
+
+    def test_offline_missing_list_is_a_failure(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "1"}):
+            data_refresh.FAILURES.clear()
+            present = os.path.join(d, "have.txt"); open(present, "w").write("x\n")
+            self.assertFalse(data_refresh.download_url("http://u/have", present)); self.assertEqual(data_refresh.FAILURES, [])
+            self.assertFalse(data_refresh.download_url("http://u/miss", os.path.join(d, "miss.txt"))); self.assertEqual(data_refresh.FAILURES, ["http://u/miss"])
+
+    def test_one_malformed_source_does_not_sink_the_others(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "sublime"))
+            lol = os.path.join(d, "lolfsaas.json"); open(lol, "w").write("<html>error page</html>")
+            psl = os.path.join(d, "psl.dat"); open(psl, "w").write("// ===BEGIN PRIVATE DOMAINS===\n// Owner : x\nexample.host\n")
+            open(os.path.join(d, "afraid_public_domains.txt"), "w").write("mooo.com\n")
+            fake = self._refresh(d, lol, psl)
+            self.assertIn("signals:lolfsaas", data_refresh.FAILURES)
+            self.assertNotIn("signals:lolfsaas", fake.d)
+            self.assertNotIn("signals:lolfsaas:staging", fake.d)
+            self.assertEqual(fake.d.get("signals:psl_private"), {"example.host": "Owner"})      # the OTHER sources still loaded
+            self.assertEqual(fake.d.get("signals:afraid_public_reg"), {"mooo.com"})
+            self.assertEqual(fake.d.get("signals:ddns_suffixes", {}).get("duckdns.org"), "duckdns")
+
+    def test_last_refresh_only_when_every_set_is_present(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "sublime"))
+            fake = self._refresh(d, os.path.join(d, "no.json"), os.path.join(d, "no.dat"))
+            self.assertIn("signals:ddns_suffixes", fake.d)            # the hard-coded source swapped ...
+            self.assertNotIn("signals:last_refresh", fake.d)          # ... but the gate is not opened on 1 of 14
+            for k in data_refresh.SIGNAL_LIVE_KEYS:
+                fake.d.setdefault(k, {"x": "y"})
+            fake = self._refresh_with(fake, d)
+            self.assertIn("signals:last_refresh", fake.d)             # every set present: stamped
+
+    def _refresh_with(self, fake, d):
+        import sys, types
+        mod = types.SimpleNamespace(from_url=lambda url: fake)
+        with patch.dict(sys.modules, {"redis": mod}), patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "1"}):
+            data_refresh.FAILURES.clear()
+            data_refresh.refresh_signals("redis://x", "top-1m", d, 24, os.path.join(d, "no.json"), os.path.join(d, "no.dat"))
+        return fake

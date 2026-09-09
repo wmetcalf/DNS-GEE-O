@@ -76,15 +76,58 @@ def check_batch(domains) -> None:
         raise ValueError(f"domains list too large: at most {MAX_DOMAINS_BYTES} bytes of names per request (the list is one argument to the binary)")
 
 
+def normalize_dns(dns: Optional[str]) -> Optional[str]:
+    """What a request's `dns` MEANS: None, "" and whitespace are all "the server default" — run_dnsgeeo
+    falls back on any falsy value, so the default-resolver guards must key on the same reading, or
+    `"dns": ""` (what a form or a null-to-empty serializer sends) skips them."""
+    return (dns or "").strip() or None
+
+
+def _binary_config_doh() -> Optional[bool]:
+    """The binary's own `doh=` setting: the same files, order and first-found rule as
+    cmd/dnsgeeo/config_loader.go (a bare-metal install writes ~/.config/dnsgeeo/dnsgeeo.conf with
+    doh=true, and run_dnsgeeo passes no --doh when neither the request nor DNSGEEO_DOH speaks)."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    for path in (os.path.join(home, ".config", "dnsgeeo", "dnsgeeo.conf"), "/usr/local/etc/dnsgeeo.conf", "/etc/dnsgeeo.conf"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:   # the first file that exists is the ONLY one read, as the binary does
+            line = line.strip()
+            if not line or line[0] in "#;" or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip().lower().replace("_", "-") == "doh":
+                v = value.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                return v.strip().lower() in ("1", "t", "true")   # strconv.ParseBool's true spellings
+        return None
+    return None
+
+
 def doh_effective(doh: Optional[bool]) -> bool:
-    return doh if doh is not None else env_bool("DNSGEEO_DOH")
+    """Whether the binary will run with DoH for this request: the request's doh, else DNSGEEO_DOH when
+    set, else the binary's own config file (run_dnsgeeo emits no --doh then, so that is what decides)."""
+    if doh is not None:
+        return doh
+    if os.environ.get("DNSGEEO_DOH", "").strip():
+        return env_bool("DNSGEEO_DOH")
+    return bool(_binary_config_doh())
 
 
 def check_doh_compatible(dns: Optional[str], doh: Optional[bool]) -> None:
     """Under DoH the binary accepts only https:// endpoints or the three IPs it can map; anything
     else makes it exit 2 on EVERY run (the composes set DNSGEEO_DOH=true, so a plain internal
     resolver as DNSGEEO_DEFAULT_DNS would fail every request while /health stayed green)."""
-    if not dns or not doh_effective(doh):
+    if not dns:
+        return
+    if not doh_effective(doh):   # the binary's OTHER exit-2 rule: without --doh an https:// server is refused
+        for entry in dns.split(","):
+            if _norm_dns(entry).startswith("https://"):
+                raise ValueError(f"dns server {entry.strip()!r} is a DoH URL: set doh=true (or DNSGEEO_DOH) to use it, or name a host:port resolver")
         return
     for entry in dns.split(","):
         e = _norm_dns(entry)
@@ -339,3 +382,53 @@ def run_dnsgeeo_psl_private_list(
         return json.loads(output.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise RuntimeError("dnsgeeo returned invalid JSON") from exc
+
+
+MAX_BODY_BYTES = 1 << 20      # a request body is buffered and parsed BEFORE any bound can run: cap it first
+
+
+class BodyCap:
+    """ASGI wrapper for BOTH unauthenticated ports (the REST app and the MCP app): refuse a body over
+    `cap` before it is buffered — by Content-Length when declared, else by counting the chunks as they
+    arrive. An overflow mid-stream is answered 413 by this wrapper: the framework's own answer to the
+    aborted read (FastAPI's 400 'error parsing the body') would send a client splitting on 413 into an
+    endless retry of the same body."""
+
+    def __init__(self, inner, cap: int = MAX_BODY_BYTES) -> None:
+        self.inner, self.cap = inner, cap
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        for k, v in scope.get("headers") or []:
+            if k == b"content-length" and v.isdigit() and int(v) > self.cap:
+                return await self._reject(send)
+        state = {"seen": 0, "over": False, "inner_started": False, "answered": False}
+
+        async def counting_receive():
+            msg = await receive()
+            if msg["type"] == "http.request":
+                state["seen"] += len(msg.get("body", b""))
+                if state["seen"] > self.cap:
+                    state["over"] = True
+                    raise RuntimeError("request body over MAX_BODY_BYTES")   # aborts the request before more is buffered
+            return msg
+
+        async def guarded_send(msg):
+            if state["over"] and not state["inner_started"]:
+                if not state["answered"]:   # the app's own answer to the aborted read is replaced by the 413
+                    state["answered"] = True
+                    await self._reject(send)
+                return
+            if msg["type"] == "http.response.start":
+                state["inner_started"] = True
+            await send(msg)
+        return await self.inner(scope, counting_receive, guarded_send)
+
+    async def _reject(self, send):
+        body = b'{"detail":"request body too large"}'
+        await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+_BodyCap = BodyCap

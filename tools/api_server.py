@@ -10,16 +10,18 @@ from pydantic import BaseModel, Field
 
 try:
     from tools import server_common
-    from tools.server_common import (ResolveTimeout, check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
-                                     run_dnsgeeo, run_dnsgeeo_psl_private_list)
+    from tools.server_common import (MAX_BODY_BYTES, BodyCap, ResolveTimeout, check_batch, check_dns_allowed,
+                                     check_doh_compatible, effective_dns, normalize_dns, run_dnsgeeo,
+                                     run_dnsgeeo_psl_private_list)
 except ImportError:
     import server_common
-    from server_common import (ResolveTimeout, check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
-                               run_dnsgeeo, run_dnsgeeo_psl_private_list)
+    from server_common import (MAX_BODY_BYTES, BodyCap, ResolveTimeout, check_batch, check_dns_allowed,
+                               check_doh_compatible, effective_dns, normalize_dns, run_dnsgeeo,
+                               run_dnsgeeo_psl_private_list)
 
 
 MAX_DOMAINS = 5000            # (server_common.check_batch holds the byte bound: the list is one --list argument)
-MAX_BODY_BYTES = 1 << 20      # a request body is buffered and parsed BEFORE any bound below can run: cap it first
+_BodyCap = BodyCap            # the cap lives in server_common (the MCP port wears the same one)
 
 
 class ResolveRequest(BaseModel):
@@ -38,38 +40,6 @@ class ResolveRequest(BaseModel):
 
 
 app = FastAPI(title="DNS-GEE-O API", version="1.0.0")
-
-
-class _BodyCap:
-    """ASGI wrapper: refuse a body over MAX_BODY_BYTES before it is buffered — by Content-Length when
-    declared, else by counting the chunks as they arrive (the API port is unauthenticated)."""
-
-    def __init__(self, inner, cap: int) -> None:
-        self.inner, self.cap = inner, cap
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            return await self.inner(scope, receive, send)
-        for k, v in scope.get("headers") or []:
-            if k == b"content-length" and v.isdigit() and int(v) > self.cap:
-                return await self._reject(send)
-        seen = 0
-
-        async def counting_receive():
-            nonlocal seen
-            msg = await receive()
-            if msg["type"] == "http.request":
-                seen += len(msg.get("body", b""))
-                if seen > self.cap:
-                    raise RuntimeError("request body over MAX_BODY_BYTES")   # aborts the request before more is buffered
-            return msg
-        return await self.inner(scope, counting_receive, send)
-
-    async def _reject(self, send):
-        body = b'{"detail":"request body too large"}'
-        await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
-        await send({"type": "http.response.body", "body": body})
-
 
 
 @app.get("/health")
@@ -115,12 +85,13 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         check_batch(req.domains)   # BYTES, as execve counts them
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
+    dns = normalize_dns(req.dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
     try:
-        check_dns_allowed(req.dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
-        check_doh_compatible(req.dns, req.doh)
+        check_dns_allowed(dns)   # an https:// URL or host:port here is an outbound request FROM this server: allowlisted only
+        check_doh_compatible(dns, req.doh)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if req.dns is None:
+    if dns is None:
         try:
             check_dns_allowed(effective_dns(None))   # the SERVER default must pass the same list, or the operator's restriction is only nominal
             check_doh_compatible(effective_dns(None), req.doh)   # ... and be usable under the effective DoH setting
@@ -130,7 +101,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
     try:
         results = run_dnsgeeo(
             domains=req.domains,
-            dns=req.dns,
+            dns=dns,
             timeout_ms=req.timeout_ms,
             parallel=req.parallel,
             prefer_ipv6=req.prefer_ipv6,

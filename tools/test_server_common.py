@@ -318,5 +318,88 @@ class Round34Tests(unittest.TestCase):
             os.environ.pop("DNSGEEO_ALLOWED_DNS"); os.environ.pop("DNSGEEO_DEFAULT_DNS")
 
 
+
+
+class Round35Tests(unittest.TestCase):
+    _client = Round34Tests._client
+
+    def test_body_cap_discriminates_the_wrapper(self):
+        # a small domains list under a large body: only the wrapper answers 413 — check_batch never sees it
+        c = self._client()
+        from fastapi.testclient import TestClient
+        from tools import api_server
+        body = b'{"domains":["example.com"],"junk":"' + b"A" * (2 << 20) + b'"}'
+        self.assertEqual(c.post("/resolve", content=body, headers={"content-type": "application/json"}).status_code, 413)
+        self.assertNotEqual(TestClient(api_server._inner_app, raise_server_exceptions=False).post("/resolve", content=body, headers={"content-type": "application/json"}).status_code, 413)
+
+    def test_chunked_overflow_is_413_not_400(self):
+        import asyncio
+        try:
+            from tools.api_server import app
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        chunks = [b"A" * (700 << 10), b"A" * (700 << 10)]
+        sent = []
+
+        async def receive():
+            body = chunks.pop(0) if chunks else b""
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        async def send(msg):
+            sent.append(msg)
+        scope = {"type": "http", "method": "POST", "path": "/resolve", "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
+                 "query_string": b"", "scheme": "http", "server": ("t", 80), "client": ("c", 1), "http_version": "1.1", "asgi": {"version": "3.0"}}
+        asyncio.run(app(scope, receive, send))
+        self.assertEqual(sent[0]["status"], 413, sent)
+
+    def test_empty_dns_takes_the_default_guards(self):
+        c = self._client(); os.environ["DNSGEEO_ALLOWED_DNS"] = "9.9.9.9:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.7:53"; os.environ.pop("DNSGEEO_DOH", None)
+        try:
+            with patch("tools.server_common._run_binary", return_value=b"[]"):
+                for dns in ("", "  "):
+                    self.assertEqual(c.post("/resolve", json={"domains": ["example.com"], "dns": dns}).status_code, 500, dns)
+        finally:
+            os.environ.pop("DNSGEEO_ALLOWED_DNS", None); os.environ.pop("DNSGEEO_DEFAULT_DNS", None)
+
+    def test_https_resolver_without_doh_is_400(self):
+        os.environ["DNSGEEO_DOH"] = "false"
+        try:
+            with self.assertRaises(ValueError):
+                server_common.check_doh_compatible("https://dns.google/dns-query", False)
+            server_common.check_doh_compatible("https://dns.google/dns-query", True)
+            server_common.check_doh_compatible("8.8.8.8:53", False)
+            self.assertEqual(self._client().post("/resolve", json={"domains": ["example.com"], "dns": "https://dns.google/dns-query", "doh": False}).status_code, 400)
+        finally:
+            os.environ.pop("DNSGEEO_DOH", None)
+
+    def test_doh_from_the_binary_config_file(self):
+        os.environ.pop("DNSGEEO_DOH", None)
+        with tempfile.TemporaryDirectory() as home:
+            conf = os.path.join(home, ".config", "dnsgeeo"); os.makedirs(conf)
+            with patch.dict(os.environ, {"HOME": home}):
+                self.assertFalse(server_common.doh_effective(None))          # no file: the binary's default
+                open(os.path.join(conf, "dnsgeeo.conf"), "w").write("# c\nDNS_SERVERS=8.8.8.8\ndoh = true\n")
+                self.assertTrue(server_common.doh_effective(None))
+                open(os.path.join(conf, "dnsgeeo.conf"), "w").write("doh=\"false\"\n")
+                self.assertFalse(server_common.doh_effective(None))
+                open(os.path.join(conf, "dnsgeeo.conf"), "w").write("doh=true\n")
+                with patch.dict(os.environ, {"DNSGEEO_DOH": "false"}):
+                    self.assertFalse(server_common.doh_effective(None))     # the environment outranks the file, as the binary's flag does
+                self.assertFalse(server_common.doh_effective(False))
+
+    def test_mcp_tool_normalizes_dns(self):
+        try:
+            from tools import mcp_server
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"mcp_server unavailable: {exc}")
+        fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        os.environ["DNSGEEO_ALLOWED_DNS"] = "9.9.9.9:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.7:53"
+        try:
+            with self.assertRaises(ValueError):
+                fn(domains=["example.com"], dns="")
+        finally:
+            os.environ.pop("DNSGEEO_ALLOWED_DNS", None); os.environ.pop("DNSGEEO_DEFAULT_DNS", None)
+
+
 if __name__ == "__main__":
     unittest.main()

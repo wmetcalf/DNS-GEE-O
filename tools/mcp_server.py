@@ -4,10 +4,10 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 
 try:
-    from tools.server_common import (check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
+    from tools.server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns,
                                      run_dnsgeeo, run_dnsgeeo_psl_private_list)
 except ImportError:
-    from server_common import (check_batch, check_dns_allowed, check_doh_compatible, effective_dns,
+    from server_common import (MAX_BODY_BYTES, BodyCap, check_batch, check_dns_allowed, check_doh_compatible, effective_dns, normalize_dns,
                                run_dnsgeeo, run_dnsgeeo_psl_private_list)
 
 
@@ -66,6 +66,7 @@ def dnsgeeo_resolve(
     """
     if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
+    dns = normalize_dns(dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
     check_dns_allowed(dns)   # an https:// URL or host:port is an outbound request FROM this server: allowlisted only
     check_doh_compatible(dns, doh)
     if dns is None:   # the same guarantee as the REST path: the server default must be allowed and usable under DoH
@@ -117,4 +118,7 @@ if __name__ == "__main__":
     # STATELESS is what lets the -lb stack balance the MCP upstream by load (tools/nginx-lb.conf):
     # keep this argument with the transport, the supported spelling (fastmcp >= 2.14 deprecates it on
     # the constructor, where a silent drop would make the server stateful again and 404 every second request)
-    app.run(transport="http", host=args.host, port=args.port, stateless_http=True)
+    # The same body cap as the REST port: FastMCP buffers and json-parses the whole JSON-RPC body before
+    # any tool guard runs, and the stock compose publishes this port with nothing in front of it
+    import uvicorn
+    uvicorn.run(BodyCap(app.http_app(stateless_http=True), MAX_BODY_BYTES), host=args.host, port=args.port)

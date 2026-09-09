@@ -6,7 +6,9 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import whois
@@ -168,7 +170,7 @@ def parse_args():
     parser.add_argument(
         "--workers",
         type=int,
-        default=int(os.getenv("DNSGEEO_WHOIS_WORKERS", "8")),
+        default=_env_int("DNSGEEO_WHOIS_WORKERS", 8),
         help=(
             "Number of parallel workers for RDAP+WHOIS lookups across distinct "
             "root domains (each worker handles one root domain end-to-end). "
@@ -331,7 +333,7 @@ def private_suffix_info(domain):
 def psl_private_info(domain):
     domain = domain.strip().strip(".")
     if not domain:
-        return "", "", "", "", False
+        return "", "", "", "", False, False   # SIX, like every other return: the caller unpacks six
     psl = _get_psl()
     public_sld = psl.privatesuffix(domain) or ""
     public_sld = public_sld.strip(".")
@@ -393,8 +395,29 @@ def ddns_providers_by_ns(name_servers):
     return sorted(set(hits))
 
 
+_HOSTNAME_RE = re.compile(r"[\w.-]{1,253}")
+
+
+def valid_hostname(name):
+    """What may reach RDAP, WHOIS and the shared cache key: letters, digits, '-', '_' and dots. The
+    names come from an unauthenticated /resolve; 'x#y.com' or 'evil.com/../x' would otherwise be
+    interpolated into the RDAP URL and the answer cached under the caller's spelling."""
+    return bool(_HOSTNAME_RE.fullmatch(name))
+
+
+def _env_int(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"whois_rdap: {name}={raw!r} is not a number: using {default}", file=sys.stderr)
+        return default
+
+
 def rdap_lookup(domain, timeout):
-    url = f"https://rdap.org/domain/{domain}"
+    url = f"https://rdap.org/domain/{urllib.parse.quote(domain, safe='')}"
     req = urllib.request.Request(url, headers={"Accept": "application/rdap+json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read().decode("utf-8", errors="replace")
@@ -517,9 +540,22 @@ def load_cache(path):
 def save_cache(path, data):
     if not path:
         return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle)
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    # write-then-rename: up to DNSGEEO_WHOIS_WORKERS x the API's thread pool of these helpers share one
+    # cache file, and an in-place truncate+write under another writer left a sparse, unparseable file
+    # that load_cache then discarded forever
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def cache_entry_is_fresh(entry, ttl_hours):
@@ -565,7 +601,7 @@ def main():
     env_ttl = os.getenv("DNSGEEO_WHOIS_CACHE_TTL_HOURS")
     ttl_hours = args.cache_ttl_hours
     if ttl_hours is None:
-        ttl_hours = int(env_ttl) if env_ttl else 24
+        ttl_hours = _env_int("DNSGEEO_WHOIS_CACHE_TTL_HOURS", 24)   # a typo here failed EVERY request while /health stayed green
 
     redis_url = os.getenv("DNSGEEO_WHOIS_REDIS_URL", "")
     redis_client = None
@@ -582,7 +618,12 @@ def main():
 
     roots = []
     domain_to_root = {}
+    invalid = set()
     for domain in inputs:
+        if not valid_hostname(domain.strip().strip(".")):
+            invalid.add(domain)   # answered by name below; never looked up, never a cache key
+            domain_to_root[domain] = ""
+            continue
         root = root_domain(domain)
         domain_to_root[domain] = root
         if root and root not in roots:
@@ -732,6 +773,9 @@ def main():
 
     results = []
     for domain in inputs:
+        if domain in invalid:
+            results.append({"domain": domain, "error": "invalid hostname"})
+            continue
         root = domain_to_root.get(domain, "")
         root_entry, cache_hit = root_results.get(root, ({"domain": root}, False))
         entry = copy.deepcopy(root_entry)

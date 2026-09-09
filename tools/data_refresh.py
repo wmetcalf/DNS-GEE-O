@@ -96,8 +96,11 @@ FAILURES: list = []   # every download or child that failed this run: main() rep
 def download_url(url, dest_path):
     """Download a URL to a file atomically."""
     if offline():
-        log(f"offline (DNSGEEO_SKIP_DATA_REFRESH): not downloading {url}; "
-            + (f"using the volume's {dest_path}" if os.path.exists(dest_path) else f"{dest_path} is MISSING and stays missing"))
+        if os.path.exists(dest_path):
+            log(f"offline (DNSGEEO_SKIP_DATA_REFRESH): not downloading {url}; using the volume's {dest_path}")
+        else:   # a failure like any other: an exit 0 with the list missing was indistinguishable from success
+            log(f"offline (DNSGEEO_SKIP_DATA_REFRESH): not downloading {url}; {dest_path} is MISSING and stays missing")
+            FAILURES.append(url)
         return False
     tmp_path = None
     try:
@@ -156,7 +159,7 @@ def iter_psl_private_entries(psl_path):
             if not in_private or not line:
                 continue
             if line.startswith("//"):
-                if not line.startswith("// ==="):
+                if not line.startswith("// ===") and "Submitted by" not in line:   # the submitter's name and e-mail are not the owner (whois_rdap.load_psl_private_rules skips them too)
                     owner_text = line[2:].strip()
                     if ":" in owner_text:
                         owner_text = owner_text.split(":", 1)[0].strip()
@@ -265,11 +268,29 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
     S = ":staging"  # suffix for staging keys
     pipe = r.pipeline()
     rename_pairs = []  # (staging_key, live_key) to RENAME after pipeline
+    import contextlib
+
+    @contextlib.contextmanager
+    def _source(live_key):
+        """One source's parse is its OWN failure. A file that downloaded cleanly but is not what it
+        claims (an HTML error page with a matching Content-Length) used to raise out of refresh_signals
+        before pipe.execute(), so NONE of the sources loaded — and every later cycle repeated it."""
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 — SystemExit (the SIGTERM handler) still propagates
+            log(f"{live_key}: unusable source file, keeping the previous data for it: {type(exc).__name__}: {exc}")
+            FAILURES.append(live_key)
+            pipe.delete(live_key + S)   # queued behind whatever this block already staged
+            rename_pairs[:] = [p for p in rename_pairs if p[1] != live_key]
     for lk in SIGNAL_LIVE_KEYS:   # a crashed run's staging keys, whether or not this run's source files exist
         pipe.delete(lk + S)
 
     # Helper to load a text file into a staging Redis set
     def load_set(filepath, live_key):
+        with _source(live_key):
+            _load_set(filepath, live_key)
+
+    def _load_set(filepath, live_key):
         if not os.path.exists(filepath):
             return
         staging = live_key + S
@@ -290,78 +311,82 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
             load_set(os.path.join(sublime_dir, filename), redis_key)
 
     # Load merged URL shorteners (Sublime + PeterDaveHello)
-    shortener_entries = set()
-    for path in [os.path.join(sublime_dir, "url_shorteners.txt"), pdh_dest]:
-        if os.path.exists(path):
-            with open(path) as f:
-                for line in f:
-                    line = line.strip().lower()
-                    if line and not line.startswith("#"):
-                        shortener_entries.add(line)
-    staging = "signals:url_shorteners" + S
-    pipe.delete(staging)   # unconditional like every other source: a crashed run's staging key must never linger
-    if shortener_entries:
-        pipe.sadd(staging, *shortener_entries)
-        rename_pairs.append((staging, "signals:url_shorteners"))
+    with _source("signals:url_shorteners"):
+        shortener_entries = set()
+        for path in [os.path.join(sublime_dir, "url_shorteners.txt"), pdh_dest]:
+            if os.path.exists(path):
+                with open(path) as f:
+                    for line in f:
+                        line = line.strip().lower()
+                        if line and not line.startswith("#"):
+                            shortener_entries.add(line)
+        staging = "signals:url_shorteners" + S
+        pipe.delete(staging)   # unconditional like every other source: a crashed run's staging key must never linger
+        if shortener_entries:
+            pipe.sadd(staging, *shortener_entries)
+            rename_pairs.append((staging, "signals:url_shorteners"))
 
     # Load afraid public registration domains
     afraid_path = os.environ.get("DNSGEEO_AFRAID_DOMAINS_PATH") or os.path.join(data_dir, "afraid_public_domains.txt")
     load_set(afraid_path, "signals:afraid_public_reg")
 
     # Load Tranco as sorted set
-    if os.path.exists(tranco_dest):
-        staging = "signals:tranco" + S
-        pipe.delete(staging)
-        with open(tranco_dest) as f:
-            mapping = {}
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split(",", 1)
-                if len(parts) == 2:
-                    try:
-                        rank = int(parts[0])
-                        domain = parts[1].strip().lower()
-                        mapping[domain] = rank
-                    except ValueError:
+    with _source("signals:tranco"):
+        if os.path.exists(tranco_dest):
+            staging = "signals:tranco" + S
+            pipe.delete(staging)
+            with open(tranco_dest) as f:
+                mapping = {}
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
                         continue
-            if mapping:
-                pipe.zadd(staging, mapping)
-                rename_pairs.append((staging, "signals:tranco"))
+                    parts = line.split(",", 1)
+                    if len(parts) == 2:
+                        try:
+                            rank = int(parts[0])
+                            domain = parts[1].strip().lower()
+                            mapping[domain] = rank
+                        except ValueError:
+                            continue
+                if mapping:
+                    pipe.zadd(staging, mapping)
+                    rename_pairs.append((staging, "signals:tranco"))
 
     # Load LOLFSaaS as hash
-    if os.path.exists(lolfsaas_path):
-        staging = "signals:lolfsaas" + S
-        pipe.delete(staging)
-        with open(lolfsaas_path) as f:
-            lol_entries = jsonmod.load(f)
-        for entry in lol_entries:
-            for domain in entry.get("domains", []):
-                domain = domain.strip().lower()
-                if not domain:
-                    continue
-                blob = jsonmod.dumps(
-                    {
-                        "name": entry.get("name", ""),
-                        "category": entry.get("category", ""),
-                        "abuse": entry.get("abuse", {}),
-                        "matched_pattern": domain,
-                    }
-                )
-                if domain.startswith("*."):
-                    pipe.hset(staging, domain[2:], blob)
-                else:
-                    pipe.hset(staging, domain, blob)
-        rename_pairs.append((staging, "signals:lolfsaas"))
+    with _source("signals:lolfsaas"):
+        if os.path.exists(lolfsaas_path):
+            staging = "signals:lolfsaas" + S
+            pipe.delete(staging)
+            with open(lolfsaas_path) as f:
+                lol_entries = jsonmod.load(f)
+            for entry in lol_entries:
+                for domain in entry.get("domains", []):
+                    domain = domain.strip().lower()
+                    if not domain:
+                        continue
+                    blob = jsonmod.dumps(
+                        {
+                            "name": entry.get("name", ""),
+                            "category": entry.get("category", ""),
+                            "abuse": entry.get("abuse", {}),
+                            "matched_pattern": domain,
+                        }
+                    )
+                    if domain.startswith("*."):
+                        pipe.hset(staging, domain[2:], blob)
+                    else:
+                        pipe.hset(staging, domain, blob)
+            rename_pairs.append((staging, "signals:lolfsaas"))
 
     # Load PSL private suffixes
-    if os.path.exists(psl_path):
-        staging = "signals:psl_private" + S
-        pipe.delete(staging)
-        for suffix, owner in iter_psl_private_entries(psl_path):
-            pipe.hset(staging, suffix, owner)
-        rename_pairs.append((staging, "signals:psl_private"))
+    with _source("signals:psl_private"):
+        if os.path.exists(psl_path):
+            staging = "signals:psl_private" + S
+            pipe.delete(staging)
+            for suffix, owner in iter_psl_private_entries(psl_path):
+                pipe.hset(staging, suffix, owner)
+            rename_pairs.append((staging, "signals:psl_private"))
 
     # Load DDNS suffix providers as hash
     ddns_suffixes = {
@@ -380,36 +405,38 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
     rename_pairs.append((staging, "signals:ddns_suffixes"))
 
     # Load dyn-dns-list as hash (domain → provider)
-    if os.path.exists(dyndns_dest):
-        staging = "signals:ddns_domains" + S
-        pipe.delete(staging)
-        with open(dyndns_dest) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("Domain,"):
-                    continue
-                parts = line.split(",", 3)
-                if len(parts) >= 3:
-                    domain = parts[0].strip().lower()
-                    provider = parts[2].strip().lower()
-                    if domain and provider:
-                        pipe.hset(staging, domain, provider)
-        rename_pairs.append((staging, "signals:ddns_domains"))
+    with _source("signals:ddns_domains"):
+        if os.path.exists(dyndns_dest):
+            staging = "signals:ddns_domains" + S
+            pipe.delete(staging)
+            with open(dyndns_dest) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("Domain,"):
+                        continue
+                    parts = line.split(",", 3)
+                    if len(parts) >= 3:
+                        domain = parts[0].strip().lower()
+                        provider = parts[2].strip().lower()
+                        if domain and provider:
+                            pipe.hset(staging, domain, provider)
+            rename_pairs.append((staging, "signals:ddns_domains"))
 
     # Load newly registered domains as set
-    if os.path.exists(nrd_dest):
-        staging = "signals:nrd" + S
-        pipe.delete(staging)
-        with open(nrd_dest) as f:
-            nrd_entries = [
-                line.strip().lower()
-                for line in f
-                if line.strip() and not line.startswith("#")
-            ]
-        if nrd_entries:
-            pipe.sadd(staging, *nrd_entries)
-            rename_pairs.append((staging, "signals:nrd"))
-            log(f"NRD: {len(nrd_entries)} domains loaded")
+    with _source("signals:nrd"):
+        if os.path.exists(nrd_dest):
+            staging = "signals:nrd" + S
+            pipe.delete(staging)
+            with open(nrd_dest) as f:
+                nrd_entries = [
+                    line.strip().lower()
+                    for line in f
+                    if line.strip() and not line.startswith("#")
+                ]
+            if nrd_entries:
+                pipe.sadd(staging, *nrd_entries)
+                rename_pairs.append((staging, "signals:nrd"))
+                log(f"NRD: {len(nrd_entries)} domains loaded")
 
     try:
         pipe.execute()
@@ -432,10 +459,16 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
         for staging_key, live_key in staged:
             rename_pipe.rename(staging_key, live_key)
         rename_pipe.execute()
-        # Update timestamp after successful swap
-        r.set("signals:last_refresh", str(int(timemod.time())))
         log(f"Signal data loaded into Redis: {len(swapped)} of {len(SIGNAL_LIVE_KEYS)} sources swapped"
             + (f", {len(absent)} ABSENT ({', '.join(k.split(':', 1)[1] for k in absent)})" if absent else ""))
+        # The timestamp is the supervisor's "redis holds the signal sets" gate (serve_all.sh waits for it
+        # before a replica binds on a first-ever start): stamp it only when every set IS there — a stamp
+        # over an absent set would open the gate on replicas that then report every lookup a clean miss
+        if absent:
+            log(f"signals:last_refresh NOT stamped: {len(absent)} of {len(SIGNAL_LIVE_KEYS)} signal sets are absent from redis;"
+                " replicas keep waiting for a complete load (bounded by their lock wait) rather than trusting an empty set")
+        else:
+            r.set("signals:last_refresh", str(int(timemod.time())))
     except Exception as exc:
         log(f"Redis pipeline failed: {exc}")
         FAILURES.append("redis-pipeline")

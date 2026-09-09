@@ -1,0 +1,73 @@
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+try:
+    from tools import whois_rdap
+except ImportError as exc:   # python-whois / publicsuffixlist missing in this interpreter
+    whois_rdap = None
+    _WHY = str(exc)
+
+
+@unittest.skipIf(whois_rdap is None, "whois_rdap deps unavailable")
+class Round35WhoisTests(unittest.TestCase):
+    def test_empty_name_returns_six_values(self):
+        self.assertEqual(len(whois_rdap.psl_private_info(".")), 6)
+        self.assertEqual(len(whois_rdap.psl_private_info("example.com")), 6)
+
+    def test_hostname_shape(self):
+        for ok in ("example.com", "xn--bcher-kva.example", "a_b.example.com", "host-1.example"):
+            self.assertTrue(whois_rdap.valid_hostname(ok), ok)
+        for bad in ("x#y.com", "evil.com/../../x", "a?b=c.com", "user@host.com", "a b.com", "a:53", ""):
+            self.assertFalse(whois_rdap.valid_hostname(bad), bad)
+
+    def test_rdap_url_is_encoded(self):
+        seen = {}
+
+        def fake_urlopen(req, timeout):
+            seen["url"] = req.full_url
+            raise OSError("stop here")
+        with patch.object(whois_rdap.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(OSError):
+                whois_rdap.rdap_lookup("x#y.com", 1)
+        self.assertEqual(seen["url"], "https://rdap.org/domain/x%23y.com")
+
+    def test_env_ints_are_tolerant(self):
+        with patch.dict(os.environ, {"DNSGEEO_WHOIS_WORKERS": "four", "DNSGEEO_WHOIS_CACHE_TTL_HOURS": "48h"}):
+            self.assertEqual(whois_rdap._env_int("DNSGEEO_WHOIS_WORKERS", 8), 8)
+            self.assertEqual(whois_rdap._env_int("DNSGEEO_WHOIS_CACHE_TTL_HOURS", 24), 24)
+        with patch.dict(os.environ, {"DNSGEEO_WHOIS_WORKERS": "3"}):
+            self.assertEqual(whois_rdap._env_int("DNSGEEO_WHOIS_WORKERS", 8), 3)
+
+    def test_save_cache_is_atomic(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json")
+            whois_rdap.save_cache(p, {"a": 1})
+            self.assertEqual(whois_rdap.load_cache(p), {"a": 1})
+            self.assertEqual([f for f in os.listdir(d) if f.endswith(".tmp")], [])
+            real_replace = os.replace
+            with patch.object(whois_rdap.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    whois_rdap.save_cache(p, {"b": 2})
+            self.assertEqual(whois_rdap.load_cache(p), {"a": 1})   # the previous cache survives a failed write
+            self.assertEqual([f for f in os.listdir(d) if f.endswith(".tmp")], [])
+
+    def test_invalid_name_is_answered_not_looked_up(self):
+        import json, subprocess
+        out = subprocess.run([sys.executable, str(ROOT / "tools" / "whois_rdap.py"), "--list", "x#y.com,.", "--no-whois", "--no-rdap", "--no-cache"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        res = json.loads(out.stdout)
+        self.assertEqual([r["domain"] for r in res], ["x#y.com", "."])
+        self.assertEqual(res[0].get("error"), "invalid hostname")
+
+
+if __name__ == "__main__":
+    unittest.main()
