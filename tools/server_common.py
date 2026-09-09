@@ -480,11 +480,13 @@ class BodyCap:
             if msg["type"] == "http.request":
                 state["seen"] += len(msg.get("body", b""))
                 if state["seen"] > self.cap:
-                    # the app sees an ENDED, truncated body — nothing more is buffered — and whatever it answers to
-                    # the broken JSON is replaced by the 413 below. Not an exception: one raised here unwound through
-                    # FastMCP's session task groups as ~54 lines of "session crashed" traceback per refused request
+                    # the app sees an ENDED body whose last byte is a NUL — no JSON parser accepts that, so the request
+                    # handler NEVER runs (a truncated body that happened to end on a complete object made the resolver
+                    # run before the 413) — and whatever it answers to the parse error is replaced by the 413 below.
+                    # Not an exception: one raised here unwound through FastMCP's session task groups as ~54 lines of
+                    # "session crashed" traceback per refused request
                     state["over"] = True
-                    return {"type": "http.request", "body": b"", "more_body": False}
+                    return {"type": "http.request", "body": b"\x00", "more_body": False}
             return msg
 
         async def guarded_send(msg):

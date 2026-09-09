@@ -371,6 +371,27 @@ class Round35Tests(unittest.TestCase):
         asyncio.run(app(scope, receive, send))
         self.assertEqual(sent[0]["status"], 413, sent)
 
+    def test_chunked_overflow_never_runs_the_resolver(self):
+        import asyncio
+        try:
+            from tools.api_server import app
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        chunks = [b'{"domains":["example.com"],"whois":false}', b" " * (700 << 10), b" " * (700 << 10)]   # a COMPLETE object, then padding past the cap
+        sent = []
+
+        async def receive():
+            body = chunks.pop(0) if chunks else b""
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        async def send(msg):
+            sent.append(msg)
+        scope = {"type": "http", "method": "POST", "path": "/resolve", "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
+                 "query_string": b"", "scheme": "http", "server": ("t", 80), "client": ("c", 1), "http_version": "1.1", "asgi": {"version": "3.0"}}
+        with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+            asyncio.run(app(scope, receive, send))
+        self.assertEqual(sent[0]["status"], 413, sent); rb.assert_not_called()
+
     def test_empty_dns_takes_the_default_guards(self):
         c = self._client(); os.environ["DNSGEEO_ALLOWED_DNS"] = "9.9.9.9:53"; os.environ["DNSGEEO_DEFAULT_DNS"] = "10.0.0.7:53"; os.environ.pop("DNSGEEO_DOH", None)
         try:
