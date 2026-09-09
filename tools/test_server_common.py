@@ -661,12 +661,14 @@ class Round36Tests(unittest.TestCase):
             # db-update-hours, a line AT bufio's 64 KiB token (65536 bytes, '\r' included) — on the LAST occurrence of a key only
             os.environ.pop("DNSGEEO_DOH", None); os.environ.pop("DNSGEEO_SIGNALS", None)
             for text in ("dns=8.8.8.8:53\nwhois=yes\n", "check-malicious=on\n", "whois-workers=eight\n", "db-update-hours=x\n", "db-update-hours=-1\n",
-                         "parallel=\u0663\n", "parallel=9999999999999999999999\n", "doh=true\ndoh=yes\n", "dns=" + "a" * 65532 + "\n", "dns=" + "a" * 65531 + "\r\n"):
+                         "parallel=\u0663\n", "parallel=9999999999999999999999\n", "doh=true\ndoh=yes\n", "dns=" + "a" * 65532 + "\n", "dns=" + "a" * 65531 + "\r\n",
+                         "timeout-ms=\" 5 \"\n", "doh=\"true \"\n", "parallel=' 4'\n"):   # the loader keeps the whitespace INSIDE the quotes; strconv refuses it
                 open(conf, "w", newline="").write(text)
                 with patch.object(server_common, "_config_paths", lambda: [conf]):
                     with self.assertRaises(server_common.BinaryConfigError, msg=text[:30]):
                         server_common.check_binary_config()
-            for text in ("dns=8.8.8.8:53\nwhois=True\ntimeout-ms=+2000\n", "doh=yes\ndoh=true\n", "timeout-ms=abc\ntimeout-ms=2000\n", "dns=" + "a" * 65531 + "\n"):   # strconv accepts these; the last line wins; 65535 bytes scans
+            for text in ("dns=8.8.8.8:53\nwhois=True\ntimeout-ms=+2000\n", "doh=yes\ndoh=true\n", "timeout-ms=abc\ntimeout-ms=2000\n", "dns=" + "a" * 65531 + "\n",
+                         "timeout-ms = \"5\"\n", "dns=\" 8.8.8.8:53 \"\n"):   # strconv accepts these; the last line wins; 65535 bytes scans; whitespace OUTSIDE the quotes is trimmed
                 open(conf, "w", newline="").write(text)
                 with patch.object(server_common, "_config_paths", lambda: [conf]):
                     server_common.check_binary_config()

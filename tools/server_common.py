@@ -190,7 +190,8 @@ def _binary_config(key: str, flagged: Optional[FrozenSet[str]] = None) -> Option
             v = value.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                 v = v[1:-1]
-            last[ck] = (n, v.strip())   # LAST occurrence wins (an appended override line corrects an earlier one — and is the only one validated)
+            last[ck] = (n, v)   # LAST occurrence wins (an appended override line corrects an earlier one — and is the only one validated);
+            # VERBATIM inside the quotes, as the loader stores it: strconv refuses " 5 " and "true " — a second strip hid that
         for ck, (n, v) in last.items():   # applyConfigValues' refusals, on the value the binary will actually parse
             if flagged is None or ck in flagged:
                 # a key a flag names is dead text to the binary (applyConfigValues gates every key on setFlags): whois=yes
