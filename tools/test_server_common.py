@@ -115,6 +115,10 @@ class RedactionAndHelperTests(unittest.TestCase):
             self.assertNotIn("pa/ss", out); self.assertNotIn("p w", out); self.assertNotIn("p@ss", out); self.assertNotIn("P%zzWORD", out)
             self.assertIn("<redacted>", out)
         self.assertEqual(server_common._redact("redis://[::1]:6379/0 fine"), "redis://[::1]:6379/0 fine")
+        # Go repeats a fragment of the userinfo OUTSIDE the quoted URL: every quoted token on that line goes
+        out = server_common._redact('signals: invalid redis URL: parse "redis://user:pa/ss@h:6379/0": invalid port ":pa" after host')
+        self.assertNotIn(":pa", out); self.assertNotIn("pa/ss", out)
+        self.assertEqual(server_common._redact('unrelated "quoted" text'), 'unrelated "quoted" text')   # no credential on the line: untouched
 
     def test_whois_helper_reaches_both_entry_points(self):
         import os

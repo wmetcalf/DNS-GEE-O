@@ -13,9 +13,20 @@ _QUOTED_URL = re.compile(r'(parse )"[^"]*://[^"]*"')   # go-redis / net/url quot
 _CRED = re.compile(r"://.*@")   # user:password@ anywhere else: greedy to the LAST @ on the line (a raw password may contain '/', '@' or spaces); over-redaction is the safe side
 
 
+_QUOTED = re.compile(r'"[^"]*"')
+
+
 def _redact(text: str) -> str:
-    """The binary's stderr is surfaced to callers and written to the log: strip URL credentials first."""
-    return _CRED.sub("://<redacted>@", _QUOTED_URL.sub(r'\1"<redacted>"', text))
+    """The binary's stderr is surfaced to callers and written to the log: strip URL credentials first.
+    A line that carried a credentialed URL loses EVERY quoted token on it too: Go's URL parser repeats a
+    fragment of the offending userinfo outside the URL (`invalid port ":pa" after host`)."""
+    out = []
+    for line in text.split("\n"):
+        if _QUOTED_URL.search(line) or _CRED.search(line):
+            line = _CRED.sub("://<redacted>@", _QUOTED_URL.sub(r'\1"<redacted>"', line))
+            line = _QUOTED.sub('"<redacted>"', line)
+        out.append(line)
+    return "\n".join(out)
 
 
 def env_bool(name: str, default: bool = False) -> bool:
