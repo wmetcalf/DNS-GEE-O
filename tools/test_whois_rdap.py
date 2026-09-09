@@ -33,11 +33,20 @@ class Round35WhoisTests(unittest.TestCase):
     def test_classification_and_cache_use_the_canonical_name(self):
         # UTS 46 mapped what was LOOKED UP but not what was CLASSIFIED: a fullwidth d got duckdns.org's registrar and 'not private';
         # 267 ignorable codepoints each minted a fresh cache key; an xn-- spelling missed the PSL's U-label private rules
-        import json, subprocess
-        names = ["evil.\uff44uckdns.org", "evil.duckdns\ufe00.org", "evil.xn--90amc.xn--p1acf", "Example.COM", "exam\u200bple.com"]
+        import io, json, subprocess, types
+        names = ["evil.\uff44uckdns.org", "evil.duckdns\ufe00.org", "evil.xn--90amc.xn--p1acf", "Example.COM", "exam\u034fple.com"]   # U+034F (CGJ, category Mn) passes the char filter and UTS 46 deletes it
         self.assertEqual(whois_rdap.canonical_hostname(names[0]), "evil.duckdns.org")
         self.assertEqual(whois_rdap.canonical_hostname(names[2]), "evil.биз.рус")
-        self.assertEqual(whois_rdap.canonical_hostname(names[3]), whois_rdap.canonical_hostname(names[4]))   # one key, one WHOIS query
+        self.assertTrue(whois_rdap.valid_hostname(names[4]))
+        self.assertEqual(whois_rdap.canonical_hostname(names[3]), whois_rdap.canonical_hostname(names[4]))
+        self.assertEqual(whois_rdap.canonical_hostname("xn--ls8h.duckdns.org"), "xn--ls8h.duckdns.org")   # an xn-- label IDNA 2008 refuses (an emoji) stays as it is on the wire: not a reason to void the name
+        self.assertTrue(whois_rdap.valid_hostname("xn--ls8h.duckdns.org")); self.assertTrue(whois_rdap.valid_hostname("evil.xn--uckdns-9x68a.org"))
+        with tempfile.TemporaryDirectory() as d:   # ONE cache key for the two spellings: the second run is a hit, one WHOIS query in all
+            cache = os.path.join(d, "c.json"); fake_whois = types.SimpleNamespace(creation_date=None, expiration_date=None, updated_date=None, registrar="R", name_servers=None, emails=None, org=None, address=None, city=None, state=None, country=None, zipcode=None, dnssec=None, status=None, registrant_postal_code=None)
+            asked = []
+            with patch.object(whois_rdap.whois, "whois", lambda domain: asked.append(domain) or fake_whois), patch.object(sys, "argv", ["whois_rdap", "--list", ",".join(names[3:]), "--no-rdap", "--cache-path", cache]), patch.object(sys, "stdout", io.StringIO()):
+                whois_rdap.main()
+            self.assertEqual(asked, ["example.com"]); self.assertEqual(list(json.load(open(cache))), ["example.com"])
         out = subprocess.run([sys.executable, whois_rdap.__file__, "--list", ",".join(names[:3]), "--no-whois", "--no-rdap", "--no-cache"], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stderr[-500:])
         res = {e["domain"]: e for e in json.loads(out.stdout)}

@@ -445,8 +445,12 @@ def _canonical_label(label):
     to its U-label; a Unicode label goes through UTS 46 + IDNA 2008 and back."""
     if label.isascii():
         low = label.lower()
-        if not low.startswith("xn--"):
+        if not low.startswith("xn--") or idna is None:
             return low
+        try:   # an xn-- label IDNA 2008 can read is compared as its U-label (the PSL's private rules are written in U-labels)
+            return idna.decode(low)
+        except (idna.IDNAError, UnicodeError):
+            return low   # one IDNA refuses (xn--ls8h, an emoji; a registrant's choice of leftmost label) is still an ASCII label on the wire: kept as it is, never a reason to void the name
     if idna is None:   # the stdlib codec is IDNA 2003 (faß.de -> fass.de, another registered name): refuse rather than mis-answer
         raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
     try:
