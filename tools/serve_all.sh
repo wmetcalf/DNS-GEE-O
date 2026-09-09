@@ -125,15 +125,24 @@ trap cleanup EXIT
 # MAXMIND_LICENSE_KEY is set (data_refresh.py runs it below).
 seed_db() {
   # $1 = seed file name in the mount, $2 = the destination the API reads (DNSGEEO_*_DB).
-  # The seed wins only when the destination is missing or OLDER than the seed: a database the
-  # background refresh downloaded last night must not be replaced by a stale seed at restart.
+  # Package-manager semantics, like the image->volume sync: a destination that is still the
+  # seed we last copied (its hash matches the record) follows a CHANGED seed, whatever the two
+  # mtimes say — a copy stamps the destination with the copy time, so a newer release carrying
+  # its own (older) timestamp used to be refused as "older than the installed one"; a destination
+  # the background refresh rewrote (hash differs from the record) is the volume's and follows the
+  # seed only when the seed is newer, as before.
   [ -n "$2" ] || return 0
   [ -f "$GEOIP_SEED_DIR/$1" ] || return 0
-  if [ -f "$2" ] && [ ! "$GEOIP_SEED_DIR/$1" -nt "$2" ]; then
-    return 0
-  fi
-  if cmp -s "$GEOIP_SEED_DIR/$1" "$2" 2>/dev/null; then
-    return 0
+  new="$(sha256sum < "$GEOIP_SEED_DIR/$1" | cut -d' ' -f1)"
+  manifest="$DATA_DIR/.seed-manifest"; mkdir -p "$DATA_DIR" 2>/dev/null; touch "$manifest" 2>/dev/null || manifest=""
+  n="$(basename "$2")"
+  recorded=""; [ -n "$manifest" ] && recorded="$(awk -v n="$n" 'substr($0, index($0, " ") + 1) == n { h = $1 } END { print h }' "$manifest")"
+  if [ -f "$2" ]; then
+    have="$(sha256sum < "$2" | cut -d' ' -f1)"
+    if [ "$have" = "$new" ]; then [ -n "$manifest" ] && [ "$recorded" != "$new" ] && record_image_hash "$n" "$new"; return 0; fi
+    if [ "$have" != "$recorded" ] && [ ! "$GEOIP_SEED_DIR/$1" -nt "$2" ]; then
+      return 0   # the volume's own copy (refreshed, or seeded before the record existed), and the seed is not newer
+    fi
   fi
   mkdir -p "$(dirname "$2")"
   # a unique temp (mktemp, O_EXCL), never a fixed or a PID-derived name: replicas share
@@ -143,6 +152,7 @@ seed_db() {
   # *.tmp sweep — "older than an hour" — would delete a sibling replica's copy in flight
   if cp "$GEOIP_SEED_DIR/$1" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$2"; then   # mktemp made it 0600
     echo "seeded $2 from $GEOIP_SEED_DIR/$1" >&2
+    [ -n "$manifest" ] && record_image_hash "$n" "$new"
   else
     rm -f "$tmp"
     echo "warning: could not seed $2 from $GEOIP_SEED_DIR/$1 (is $(dirname "$2") writable?)" >&2
