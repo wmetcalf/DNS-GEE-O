@@ -30,6 +30,24 @@ class Round35WhoisTests(unittest.TestCase):
         for bad in ("x#y.com", "evil.com/../../x", "a?b=c.com", "user@host.com", "a b.com", "a:53", "", "ab\u200ccd.com", "co·mo.com"):   # a joiner or a middle dot OUT of context (col·lab is IN context: the dot sits between two l) is what IDNA refuses
             self.assertFalse(whois_rdap.valid_hostname(bad), bad)
 
+    def test_classification_and_cache_use_the_canonical_name(self):
+        # UTS 46 mapped what was LOOKED UP but not what was CLASSIFIED: a fullwidth d got duckdns.org's registrar and 'not private';
+        # 267 ignorable codepoints each minted a fresh cache key; an xn-- spelling missed the PSL's U-label private rules
+        import json, subprocess
+        names = ["evil.\uff44uckdns.org", "evil.duckdns\ufe00.org", "evil.xn--90amc.xn--p1acf", "Example.COM", "exam\u200bple.com"]
+        self.assertEqual(whois_rdap.canonical_hostname(names[0]), "evil.duckdns.org")
+        self.assertEqual(whois_rdap.canonical_hostname(names[2]), "evil.биз.рус")
+        self.assertEqual(whois_rdap.canonical_hostname(names[3]), whois_rdap.canonical_hostname(names[4]))   # one key, one WHOIS query
+        out = subprocess.run([sys.executable, whois_rdap.__file__, "--list", ",".join(names[:3]), "--no-whois", "--no-rdap", "--no-cache"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-500:])
+        res = {e["domain"]: e for e in json.loads(out.stdout)}
+        self.assertEqual(res[names[0]].get("ddns_provider_by_suffix"), "duckdns", res[names[0]])
+        self.assertTrue(res[names[1]].get("psl_is_private"), res[names[1]])
+        self.assertEqual(res[names[2]].get("psl_private_owner"), "Rusnames Limited", res[names[2]])
+        self.assertEqual(sorted(res), sorted(names[:3]))   # the caller's spelling is what the answer is filed under
+        with patch.object(whois_rdap, "idna", None):   # without the idna package the stdlib codec (IDNA 2003) would answer for faß.de as fass.de: refused instead
+            self.assertFalse(whois_rdap.valid_hostname("faß.de")); self.assertTrue(whois_rdap.valid_hostname("Example.com"))
+
     def test_lookups_ask_about_the_idna2008_alabel(self):
         # the stdlib codec (python-whois's own) maps ZWNJ away: نامه‌ای.com became xn--mgba3gch31f.com, the registrar of ANOTHER name
         import types
@@ -51,6 +69,8 @@ class Round35WhoisTests(unittest.TestCase):
         self.assertEqual(whois_rdap._alabel("col·legi.cat"), "xn--collegi-xma.cat")
         self.assertEqual(whois_rdap._alabel("Bücher.Example"), "xn--bcher-kva.example")   # UTS 46 case mapping: plain IDNA 2008 refused the capital
         self.assertEqual(whois_rdap._alabel("example.com"), "example.com")
+        self.assertEqual(whois_rdap._alabel("a_b.bücher.example"), "a_b.xn--bcher-kva.example")   # per label: IDNA is not asked about an ASCII label it would refuse
+        self.assertEqual(whois_rdap.canonical_hostname("A_B.XN--BCHER-KVA.example"), "a_b.bücher.example")
 
     def test_rdap_url_is_encoded(self):
         seen = {}

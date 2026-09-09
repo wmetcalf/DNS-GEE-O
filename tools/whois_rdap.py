@@ -423,13 +423,36 @@ def valid_hostname(name):
         return False
     if not all(c in "._-" or c in _IDNA_CONTEXT or c.isalnum() or unicodedata.category(c).startswith("M") for c in name):
         return False
-    if name.isascii():
-        return True
-    try:   # a Unicode name must have ONE A-label: what RDAP and WHOIS are asked about (see _alabel)
-        _alabel(name)
+    try:   # a name must have ONE canonical form: what is classified, cached and looked up (see canonical_hostname)
+        canonical_hostname(name)
     except ValueError:
         return False
     return True
+
+
+def canonical_hostname(name):
+    """The ONE spelling every other step works on: UTS 46 mapping (case, width, ignorables) then IDNA 2008, back
+    to U-labels. `evil.ｄuckdns.org` (fullwidth d) and `evil.xn--90amc.xn--p1acf` are then the names the PSL
+    private rules and the DDNS suffix table are written in — the raw spelling matched neither and was answered
+    'not private' with duckdns.org's registrar, and 267 ignorable codepoints each minted a fresh cache key for one
+    A-label. The caller's spelling stays in the answer's `domain`. Raises ValueError for a name IDNA refuses."""
+    return ".".join(_canonical_label(label) for label in name.split("."))
+
+
+def _canonical_label(label):
+    """Per label, because IDNA judges labels and an ASCII label is not IDNA's to judge: `a_b` (an SRV or DKIM
+    owner name) is a DNS name IDNA 2008 refuses, so ASCII labels are only lowercased; an xn-- label is decoded
+    to its U-label; a Unicode label goes through UTS 46 + IDNA 2008 and back."""
+    if label.isascii():
+        low = label.lower()
+        if not low.startswith("xn--"):
+            return low
+    if idna is None:   # the stdlib codec is IDNA 2003 (faß.de -> fass.de, another registered name): refuse rather than mis-answer
+        raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
+    try:
+        return idna.decode(idna.encode(label, uts46=True).decode("ascii"))
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
 
 
 # The codepoints IDNA 2008 admits only in context (RFC 5892 appendix A): the joiners ZWNJ/ZWJ (CONTEXTJ — a Persian
@@ -443,14 +466,16 @@ def _alabel(name):
     is IDNA 2003 and maps ZWNJ/ZWJ to NOTHING, so python-whois's own domain.encode('idna') turned نامه‌ای.com
     into xn--mgba3gch31f.com — a DIFFERENT registered name (نامهای.com) — and its registrar and dates were
     cached under the caller's spelling. Raises ValueError for a name IDNA refuses (a joiner out of context)."""
-    if name.isascii():
-        return name
-    if idna is None:
-        if any(c in _IDNA_CONTEXT for c in name):
-            raise ValueError("the idna package is not installed: a name with a contextual codepoint cannot be encoded faithfully")
-        return name.encode("idna").decode("ascii")   # no context codepoint: the two codecs agree
+    return ".".join(_alabel_label(label) for label in name.split("."))
+
+
+def _alabel_label(label):
+    if label.isascii():   # an ASCII label (a_b included) is passed as it is, lowercased; IDNA is not asked
+        return label.lower()
+    if idna is None:   # canonical_hostname already refused every non-ASCII name on this path
+        raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
     try:
-        return idna.encode(name, uts46=True).decode("ascii")   # UTS 46 maps case and width first: plain IDNA 2008 refuses an uppercase Ü outright (Bücher.example); the joiners survive (non-transitional)
+        return idna.encode(label, uts46=True).decode("ascii")   # UTS 46 maps case and width first: plain IDNA 2008 refuses an uppercase Ü outright (Bücher.example); the joiners survive (non-transitional)
     except (idna.IDNAError, UnicodeError) as exc:
         raise ValueError(f"not an IDNA 2008 name: {exc}") from None
 
@@ -709,12 +734,14 @@ def main():
     roots = []
     domain_to_root = {}
     invalid = set()
+    canonical = {}   # caller's spelling -> the one form classified, cached and looked up (the answer keeps the spelling)
     for domain in inputs:
         if not valid_hostname(domain.strip().strip(".")):
             invalid.add(domain)   # answered by name below; never looked up, never a cache key
             domain_to_root[domain] = ""
             continue
-        root = root_domain(domain)
+        canonical[domain] = canonical_hostname(domain.strip().strip("."))
+        root = root_domain(canonical[domain])
         domain_to_root[domain] = root
         if root and root not in roots:
             roots.append(root)
@@ -870,7 +897,7 @@ def main():
         root_entry, cache_hit = root_results.get(root, ({"domain": root}, False))
         entry = copy.deepcopy(root_entry)
         entry["domain"] = domain
-        public_sld, private_sld, private_suffix, private_owner, is_private, private_supported = psl_private_info(domain)
+        public_sld, private_sld, private_suffix, private_owner, is_private, private_supported = psl_private_info(canonical[domain])
         if private_supported:
             if public_sld:
                 entry["psl_public_registrable_domain"] = public_sld
@@ -884,7 +911,7 @@ def main():
                 if private_owner:
                     entry["psl_private_owner"] = private_owner
             entry["psl_is_private"] = is_private
-        suffix_provider = ddns_provider_by_suffix(domain)
+        suffix_provider = ddns_provider_by_suffix(canonical[domain])
         if suffix_provider:
             entry["ddns_provider_by_suffix"] = suffix_provider
         ns_providers = ddns_providers_by_ns(entry.get("name_servers"))
