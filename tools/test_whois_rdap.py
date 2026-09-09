@@ -67,6 +67,7 @@ class Round35WhoisTests(unittest.TestCase):
         res = json.loads(out.stdout)
         self.assertEqual([r["domain"] for r in res], ["x#y.com", "."])
         self.assertEqual(res[0].get("error"), "invalid hostname")
+        self.assertEqual(res[0].get("whois_error"), "invalid hostname")   # the field the Go wrapper forwards (whois_tool.go); "error" alone is dropped
 
 
 
@@ -80,6 +81,13 @@ class Round36WhoisTests(unittest.TestCase):
         self.assertEqual(f("Submitted by Tyler Hall <sysadmin@a2hosting.com>"), "")
         self.assertEqual(f("T.Kabu <webmaster@fvg-on.net>"), "")
         self.assertEqual(f("===END PRIVATE DOMAINS==="), "")
+
+    def test_save_cache_writes_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "target.json"); link = os.path.join(d, "link.json")
+            open(target, "w").write('{"old": 1}'); os.symlink(target, link)
+            whois_rdap.save_cache(link, {"new": 2})
+            self.assertTrue(os.path.islink(link)); self.assertEqual(whois_rdap.load_cache(target), {"new": 2})   # the link survives, the TARGET got the data
 
     def test_save_cache_keeps_the_file_world_readable(self):
         with tempfile.TemporaryDirectory() as d:

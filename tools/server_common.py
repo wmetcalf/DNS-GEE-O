@@ -149,6 +149,15 @@ def _config_paths() -> list:
     return ([os.path.join(home, ".config", "dnsgeeo", "dnsgeeo.conf")] if home else []) + paths
 
 
+# applyConfigValues (config_loader.go) refuses a value it cannot parse with strconv.ParseBool / Atoi and the
+# binary exits 1 ("Config parse error"): the walk below mirrors those refusals too, so a `whois=yes` (the
+# spelling every OTHER knob in this project accepts) is "server misconfigured" and not a doomed spawn per request
+_CONFIG_BOOL_KEYS = ("prefer-ipv6", "pretty", "check-malicious", "doh", "signals", "whois")
+_CONFIG_INT_KEYS = ("timeout-ms", "parallel", "whois-timeout-ms", "whois-workers", "db-update-hours")
+_GO_BOOLS = ("1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False")   # strconv.ParseBool, exactly
+_SCAN_TOKEN_MAX = 64 * 1024   # bufio.Scanner's default MaxScanTokenSize: a longer line is "token too long", exit 1
+
+
 def _binary_config(key: str) -> Optional[str]:
     """One key of the binary's own config file — the same files, order, first-found rule, key spelling
     and quote stripping as config_loader.go. install.sh writes such a file (dns=..., no doh key) and
@@ -164,6 +173,8 @@ def _binary_config(key: str) -> Optional[str]:
             raise BinaryConfigError(f"the binary's config file {path} cannot be read ({exc.strerror}); the binary refuses to start on it") from exc
         found = None
         for n, line in enumerate(lines, 1):   # the first file that exists is the ONLY one read, as the binary does
+            if len(line.encode("utf-8", "surrogateescape")) > _SCAN_TOKEN_MAX:
+                raise BinaryConfigError(f"the binary's config file {path} line {n} is longer than bufio.Scanner's 64 KiB token; the binary refuses to start on it")
             line = line.strip()
             if not line or line[0] in "#;":
                 continue
@@ -172,11 +183,17 @@ def _binary_config(key: str) -> Optional[str]:
             k, value = line.split("=", 1)
             if not k.strip():   # config_loader.go: "invalid config key on line N" -> exit 1 (the loader's OTHER refusal)
                 raise BinaryConfigError(f"the binary's config file {path} line {n} has an empty key; the binary refuses to start on it")
-            if k.strip().lower().replace("_", "-") == key:
-                v = value.strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-                    v = v[1:-1]
-                found = v.strip()   # LAST occurrence wins, as parseConfig's map assignment does (an appended override line)
+            ck = k.strip().lower().replace("_", "-")
+            v = value.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            v = v.strip()
+            if ck in _CONFIG_BOOL_KEYS and v not in _GO_BOOLS:
+                raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a boolean (true/false, as strconv.ParseBool reads it — not yes/on); the binary refuses to start on it")
+            if ck in _CONFIG_INT_KEYS and not re.fullmatch(r"[+-]?\d+", v):
+                raise BinaryConfigError(f"the binary's config file {path} line {n}: {ck} must be a whole number; the binary refuses to start on it")
+            if ck == key:
+                found = v   # LAST occurrence wins, as parseConfig's map assignment does (an appended override line)
         return found
     return None
 

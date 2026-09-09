@@ -582,6 +582,24 @@ class Round36Tests(unittest.TestCase):
                     # a request naming BOTH dns and doh, with env defaults set: no guard reads the file — the explicit check does
                     r = c.post("/resolve", json={"domains": ["example.com"], "dns": "8.8.8.8:53", "doh": True})
                     self.assertEqual(r.status_code, 500); self.assertIn("config file is invalid", r.json()["detail"]); rb.assert_not_called()
+                try:
+                    from tools import mcp_server
+                    fn = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+                    with patch("tools.mcp_server.run_dnsgeeo", return_value=[]) as rd:   # the same request shape on MCP: the explicit check, not a doomed spawn
+                        with self.assertRaises(ValueError) as cm:
+                            fn(domains=["example.com"], dns="8.8.8.8:53", doh=True)
+                        self.assertIn("config file is invalid", str(cm.exception)); rd.assert_not_called()
+                except ImportError:
+                    pass
+            # applyConfigValues' refusals: a boolean spelt yes/on, a non-integer number, a line past bufio's 64 KiB token
+            for text in ("dns=8.8.8.8:53\nwhois=yes\n", "check-malicious=on\n", "whois-workers=eight\n", "db-update-hours=x\n", "dns=" + "a" * (65 * 1024) + "\n"):
+                open(conf, "w").write(text)
+                with patch.object(server_common, "_config_paths", lambda: [conf]):
+                    with self.assertRaises(server_common.BinaryConfigError, msg=text[:30]):
+                        server_common.check_binary_config()
+            open(conf, "w").write("dns=8.8.8.8:53\nwhois=True\ntimeout-ms=+2000\n")   # strconv accepts these
+            with patch.object(server_common, "_config_paths", lambda: [conf]):
+                server_common.check_binary_config()
 
     def test_comma_only_DEFAULT_is_nothing_not_a_bypass(self):
         with patch.dict(os.environ, {"DNSGEEO_DEFAULT_DNS": ","}):

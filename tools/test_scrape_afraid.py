@@ -35,6 +35,12 @@ class Round35ScrapeTests(unittest.TestCase):
             domains, complete = scr.scrape_all(delay=0)
         self.assertEqual(domains, ["a.com"]); self.assertFalse(complete)
 
+    def test_max_pages_is_the_operators_limit_not_a_failure(self):
+        pages = {i: _page(i, 10, [(f"d{i}.com", "public")]) for i in range(1, 11)}
+        with patch.object(scr, "fetch_page", lambda page, delay: pages[page]), patch.object(scr.time, "sleep", lambda s: None):
+            domains, complete = scr.scrape_all(delay=0, max_pages=3)
+        self.assertEqual(domains, ["d1.com", "d2.com", "d3.com"]); self.assertTrue(complete)
+
     def test_full_scrape_is_complete(self):
         pages = {1: _page(1, 2, [("a.com", "public")]), 2: _page(2, 2, [("b.com", "public")])}
         with patch.object(scr, "fetch_page", lambda page, delay: pages[page]), patch.object(scr.time, "sleep", lambda s: None):

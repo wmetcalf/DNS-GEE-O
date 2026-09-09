@@ -107,6 +107,7 @@ def scrape_all(delay=DEFAULT_DELAY, max_pages=None):
     while True:
         if max_pages and page > max_pages:
             print(f"Reached max pages limit ({max_pages})", file=sys.stderr)
+            complete = True   # the OPERATOR's limit, not a failure: --max-pages N writes its N pages (the truncation guard is for the registry stopping early)
             break
 
         label = f"Page {page}" + (f"/{total_pages}" if total_pages else "")

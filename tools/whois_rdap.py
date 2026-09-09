@@ -553,6 +553,7 @@ def load_cache(path):
 def save_cache(path, data):
     if not path:
         return
+    path = os.path.realpath(path)   # write THROUGH a symlinked cache path, as the old open(path, "w") did: the atomic rename replaces the TARGET, not the link
     d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True)
     # write-then-rename: up to DNSGEEO_WHOIS_WORKERS x the API's thread pool of these helpers share one
