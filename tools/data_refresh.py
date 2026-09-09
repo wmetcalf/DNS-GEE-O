@@ -40,24 +40,40 @@ def download_timeout() -> int:
 
 
 def download_total_budget() -> int:
-    """DNSGEEO_DOWNLOAD_TOTAL_S (default 900): wall-clock cap on ONE download's body. The socket
-    timeout only bounds each recv, so a server that trickles bytes forever never trips it."""
+    """DNSGEEO_DOWNLOAD_TOTAL_S (default 1800): wall-clock cap on ONE download's body. The socket
+    timeout only bounds each recv, so a server that trickles bytes forever never trips it. 1800 s
+    puts the floor for the 40 MB NRD list at ~23 kB/s."""
     raw = os.environ.get("DNSGEEO_DOWNLOAD_TOTAL_S", "").strip()
     try:
-        return max(1, int(raw)) if raw else 900
+        return max(1, int(raw)) if raw else 1800
     except ValueError:
-        return 900
+        log(f"warning: DNSGEEO_DOWNLOAD_TOTAL_S={raw!r} is not a number of seconds; using 1800")
+        return 1800
 
 
 def _copy_with_deadline(response, out, url, chunk=1 << 20):
+    """Copy the body in bounded reads under the wall-clock budget, and REFUSE a truncated body:
+    read1() returns b'' on a short Content-Length body where read() raised IncompleteRead, so
+    the byte count is checked against the declared length — a fragment must never replace a
+    good file. A transfer that completes just past the budget is kept (only pending data is
+    abandoned)."""
     deadline = time.monotonic() + download_total_budget()
+    declared = response.getheader("Content-Length") if hasattr(response, "getheader") else None
+    expected = int(declared) if declared and declared.isdigit() else None
+    total = 0
     while True:
-        buf = response.read1(chunk) if hasattr(response, "read1") else response.read(chunk)   # read1: one recv per call, so the deadline is checked between recvs
+        buf = response.read1(chunk) if hasattr(response, "read1") else response.read(chunk)
         if not buf:
-            return
+            break
         out.write(buf)
+        total += len(buf)
         if time.monotonic() > deadline:
-            raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S)")
+            more = response.read1(chunk) if hasattr(response, "read1") else response.read(chunk)
+            if more:
+                raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S)")
+            break
+    if expected is not None and total != expected:
+        raise IOError(f"truncated body from {url}: {total} of {expected} bytes")
 
 
 def download_url(url, dest_path):
@@ -391,10 +407,10 @@ def refresh_geoip(refresh_hours):
             # its temporaries, KILL only if it ignores that
             raw = os.environ.get("DNSGEEO_GEOIP_TOTAL_TIMEOUT_S", "").strip()
             try:
-                budget = max(1, int(raw)) if raw else 1800   # clamped like every other timeout: 0 would kill the child at once
+                budget = max(1, int(raw)) if raw else 3600   # clamped like every other timeout: 0 would kill the child at once; 2 downloads + extraction
             except ValueError:
-                log(f"warning: DNSGEEO_GEOIP_TOTAL_TIMEOUT_S={raw!r} is not a number of seconds; using 1800")
-                budget = 1800
+                log(f"warning: DNSGEEO_GEOIP_TOTAL_TIMEOUT_S={raw!r} is not a number of seconds; using 3600")
+                budget = 3600
             proc = subprocess.Popen([sys.executable, geoip_script], env=env)
             try:
                 try:

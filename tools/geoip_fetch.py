@@ -15,6 +15,16 @@ def log(msg):
     sys.stderr.write(msg + "\n")
 
 
+def download_total_budget() -> int:
+    """DNSGEEO_DOWNLOAD_TOTAL_S (default 1800), tolerant like download_timeout()."""
+    raw = os.environ.get("DNSGEEO_DOWNLOAD_TOTAL_S", "").strip()
+    try:
+        return max(1, int(raw)) if raw else 1800
+    except ValueError:
+        log(f"warning: DNSGEEO_DOWNLOAD_TOTAL_S={raw!r} is not a number of seconds; using 1800")
+        return 1800
+
+
 def download_timeout() -> int:
     """DNSGEEO_DOWNLOAD_TIMEOUT_S, seconds; empty or non-numeric falls back to 180 with ONE
     warning instead of every download failing with an int() error."""
@@ -45,15 +55,26 @@ def download_and_extract(edition_id, license_key, dest_path):
 
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=download_timeout()) as response, open(archive_path, "wb") as out_file:
-            # chunked with a wall-clock cap: the socket timeout bounds each recv, not a trickle
-            deadline = time.monotonic() + max(1, int(os.environ.get("DNSGEEO_DOWNLOAD_TOTAL_S", "900") or "900"))
+            # chunked with a wall-clock cap (the socket timeout bounds each recv, not a trickle),
+            # and the byte count checked against Content-Length: read1 returns b'' on a short
+            # body where read() raised IncompleteRead
+            deadline = time.monotonic() + download_total_budget()
+            declared = response.getheader("Content-Length")
+            expected = int(declared) if declared and declared.isdigit() else None
+            total = 0
             while True:
                 buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
                 if not buf:
                     break
                 out_file.write(buf)
+                total += len(buf)
                 if time.monotonic() > deadline:
-                    raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget")
+                    more = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
+                    if more:
+                        raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget")
+                    break
+            if expected is not None and total != expected:
+                raise IOError(f"truncated {edition_id} archive: {total} of {expected} bytes")
         with tarfile.open(archive_path, "r:gz") as tar:
             tar.extractall(tmpdir)
         mmdb_path = None
