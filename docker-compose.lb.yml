@@ -6,7 +6,7 @@ x-dnsgeeo: &dnsgeeo
   # (5 s) when the stop lands; give it room inside docker's own limit instead of the 10 s default
   stop_grace_period: ${DNSGEEO_STOP_GRACE_PERIOD:-30s}
   healthcheck:
-    test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+    test: ["CMD", "sh", "/app/tools/healthcheck.sh"]   # the API at the address it bound (DNSGEEO_API_HOST/PORT), like the supervisor's own probe
     interval: 30s
     timeout: 5s
     retries: 3

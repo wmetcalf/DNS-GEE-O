@@ -77,8 +77,19 @@ def _copy_with_deadline(response, out, url, chunk=1 << 20):
         raise IOError(f"truncated body from {url}: {total} of {expected} bytes")
 
 
+def offline() -> bool:
+    """DNSGEEO_SKIP_DATA_REFRESH: never download — but still LOAD the volume's copies into Redis
+    (redis has no volume in either compose: skipping the whole run left every signal key empty
+    while the log said the volume's data was being served)."""
+    return os.environ.get("DNSGEEO_SKIP_DATA_REFRESH", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def download_url(url, dest_path):
     """Download a URL to a file atomically."""
+    if offline():
+        log(f"offline (DNSGEEO_SKIP_DATA_REFRESH): not downloading {url}; "
+            + (f"using the volume's {dest_path}" if os.path.exists(dest_path) else f"{dest_path} is MISSING and stays missing"))
+        return False
     tmp_path = None
     try:
         # a UNIQUE temp (mkstemp, O_EXCL) — replicas share /app/data, and a PID is no
@@ -414,6 +425,9 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours):
 
 def refresh_geoip(refresh_hours):
     """Delegate to existing geoip_fetch.py which has its own staleness logic."""
+    if offline():
+        log("offline (DNSGEEO_SKIP_DATA_REFRESH): GeoLite2 refresh skipped")
+        return
     try:
         # Import the existing geoip_fetch module
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -468,6 +482,9 @@ def main():
     # without the force flag it means fetch only what is MISSING (a huge age keeps every
     # present file; needs_refresh still returns True for an absent one)
     effective_hours = 0 if force else (refresh_hours if refresh_hours > 0 else 10**9)
+    if offline():
+        effective_hours = 10**9   # every present file is kept as it is; an absent one is reported, not fetched
+        log("offline (DNSGEEO_SKIP_DATA_REFRESH): no downloads; loading the volume's copies")
 
     refresh_geoip(effective_hours)
     refresh_lolfsaas(lolfsaas_path, effective_hours)

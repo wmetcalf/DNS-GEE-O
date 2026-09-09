@@ -2,13 +2,8 @@
 set -eu
 
 API_HOST="${DNSGEEO_API_HOST:-0.0.0.0}"
-case "$API_HOST" in   # where the container's own probe reaches the API it bound: a listener that excludes 127.0.0.1 is not a dead one
-  ""|0.0.0.0) PROBE_HOST=127.0.0.1 ;;
-  ::|"[::]") PROBE_HOST="[::1]" ;;
-  \[*) PROBE_HOST="$API_HOST" ;;
-  *:*) PROBE_HOST="[$API_HOST]" ;;   # an IPv6 literal, bracketed for the URL
-  *) PROBE_HOST="$API_HOST" ;;
-esac
+. "$(dirname "$0")/probe_host.sh"   # shared with docker's healthcheck (tools/healthcheck.sh)
+PROBE_HOST="$(probe_host "$API_HOST")"
 API_PORT="${DNSGEEO_API_PORT:-8080}"
 MCP_HOST="${DNSGEEO_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${DNSGEEO_MCP_PORT:-9090}"
@@ -262,11 +257,12 @@ startup_volume_work() {  # $1 = seconds to wait for the lock (0 = try once); run
         flock -n 9 || exit "$LOCK_TIMEOUT_RC"
       fi
       sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs
-      if [ "$SKIP" != "1" ]; then DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2; fi
+      # with DNSGEEO_SKIP_DATA_REFRESH the script runs OFFLINE (no download; it still loads the volume's copies into Redis)
+      DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2
       exit 0 ) 9>>"$REFRESH_LOCK"
   else
     sweep_stale_temps; [ -d "$IMAGE_DATA" ] && sync_image_data; seed_dbs
-    if [ "$SKIP" != "1" ]; then DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2; fi
+    DNSGEEO_DATA_FORCE_REFRESH="$FORCE" python /app/tools/data_refresh.py || echo "warning: initial data refresh failed (status $?); continuing" >&2
   fi
 }
 startup_volume_work 0 &
@@ -277,7 +273,7 @@ if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then
   if [ "$LOCK_WAIT" -le 0 ]; then
     # 0 = "never queue behind a sibling": the work is left to the daily cycle, said once — a retry
     # loop over an instant non-blocking try would be a silent fork storm for as long as the lock is held
-    echo "warning: DNSGEEO_REFRESH_LOCK_WAIT_S=0: the startup sweep, image sync and initial refresh are not queued; the daily cycle does them" >&2
+    echo "warning: DNSGEEO_REFRESH_LOCK_WAIT_S=0: startup work not queued — the daily cycle sweeps and refreshes; the image sync and GeoIP seeding wait for the next start" >&2
   else
     # QUEUED means it happens: keep waiting in LOCK_WAIT slices (each expiry announced above) until
     # the lock is won — the API is serving meanwhile, and on_signal tree-kills this subshell
@@ -302,9 +298,8 @@ if [ "$MCP_ENABLED" = "1" ]; then
 fi
 
 # Background data refresh loop
-if [ "$SKIP" = "1" ]; then
-  echo "DNSGEEO_SKIP_DATA_REFRESH: no data refresh at start or daily; serving the volume's data as pinned" >&2
-elif [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
+[ "$SKIP" = "1" ] && echo "DNSGEEO_SKIP_DATA_REFRESH: no downloads at start or daily; the volume's copies are served as pinned and loaded into Redis each cycle" >&2
+if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_SECONDS="$(num_or "${DNSGEEO_DATA_REFRESH_SECONDS:-$((DATA_REFRESH_HOURS * 3600))}" $((DATA_REFRESH_HOURS * 3600)) DNSGEEO_DATA_REFRESH_SECONDS)"   # seconds override: tests
   [ "$REFRESH_SECONDS" -ge 1 ] || REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
   (
