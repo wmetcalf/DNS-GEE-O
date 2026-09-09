@@ -239,16 +239,20 @@ def _lolfsaas_shape_ok(entries) -> bool:
     """What json.Unmarshal into []lolfsaasEntry accepts: a list of objects whose known fields have the struct's
     types (a null is the zero value; a number in a string field, a string in the domains list, a non-object
     abuse is an error). Unknown keys are ignored, as Go ignores them."""
+    if entries is None:
+        return True   # a top-level null is a nil slice to Go: the binary runs with no list
     if not isinstance(entries, list):
         return False
     for e in entries:
+        if e is None:
+            continue   # a null entry is the zero struct, no error
         if not isinstance(e, dict):
             return False
         for k in ("name", "category"):
             if e.get(k) is not None and not isinstance(e[k], str):
                 return False
-        if e.get("domains") is not None and not (isinstance(e["domains"], list) and all(isinstance(x, str) for x in e["domains"])):
-            return False
+        if e.get("domains") is not None and not (isinstance(e["domains"], list) and all(x is None or isinstance(x, str) for x in e["domains"])):
+            return False   # (a null domain is the empty string to Go)
         if e.get("abuse") is not None:
             if not isinstance(e["abuse"], dict):
                 return False

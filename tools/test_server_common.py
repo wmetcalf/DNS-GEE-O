@@ -720,10 +720,12 @@ class Round36Tests(unittest.TestCase):
             lst = os.path.join(d, "l.json"); open(lst, "w").write("[]"); obj = os.path.join(d, "o.json"); open(obj, "w").write("{}"); bad = os.path.join(d, "b.json"); open(bad, "w").write("nope")
             nums = os.path.join(d, "n.json"); open(nums, "w").write("[1, 2]")   # a list, but json.Unmarshal into []lolfsaasEntry wants objects
             typed = os.path.join(d, "t.json"); open(typed, "w").write('[{"name": 1}]'); abuse = os.path.join(d, "a.json"); open(abuse, "w").write('[{"name": "x", "abuse": {"c2": "high"}}]'); good = os.path.join(d, "g.json"); open(good, "w").write('[{"name": "x", "category": "c", "domains": ["a.com"], "abuse": {}, "extra": 1}, {"name": null}]')
+            nulls = os.path.join(d, "nulls.json"); open(nulls, "w").write('[null, {"name": "x", "domains": [null, "a.com"], "abuse": null}]')   # every null is a zero value to Go
+            topnull = os.path.join(d, "topnull.json"); open(topnull, "w").write("null")   # a nil slice: the binary runs without the list
             padded = os.path.join(d, "padded.mmdb"); open(padded, "wb").write(b"\xab\xcd\xefMaxMind.com" + b"\0" * (200 * 1024))   # the reader searches the WHOLE file (LastIndex), not a tail window
             cases = [("city-db=/nonexistent/GeoLite2-City.mmdb\n", 500), (f"asn-db={notdb}\n", 500), (f"city-db={d}\n", 500), (f"city-db={mmdb}\n", 200), (f"asn-db={padded}\n", 200),
                      (f"lolfsaas-db={obj}\n", 500), (f"lolfsaas-db={bad}\n", 500), (f"lolfsaas-db={d}\n", 500), (f"lolfsaas-db={lst}\n", 200), ("lolfsaas-db=/nonexistent/data.json\n", 200),
-                     (f"lolfsaas-db={nums}\n", 500), (f"lolfsaas-db={typed}\n", 500), (f"lolfsaas-db={abuse}\n", 500), (f"lolfsaas-db={good}\n", 200)]
+                     (f"lolfsaas-db={nums}\n", 500), (f"lolfsaas-db={typed}\n", 500), (f"lolfsaas-db={abuse}\n", 500), (f"lolfsaas-db={good}\n", 200), (f"lolfsaas-db={nulls}\n", 200), (f"lolfsaas-db={topnull}\n", 200)]
             if os.geteuid() != 0:
                 cases.append((f"city-db={unreadable}\n", 500))
             for text, want in cases:
