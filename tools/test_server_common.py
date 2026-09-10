@@ -594,6 +594,11 @@ class Round36Tests(unittest.TestCase):
             with self.assertRaises(ValueError) as cm:
                 fn(domains=["example.com"], doh=False)
         self.assertIn("doh=false", str(cm.exception)); self.assertNotIn("dns.google", str(cm.exception))
+        with patch.dict(os.environ, {"DNSGEEO_ALLOWED_DNS": "10.0.0.53:53", "DNSGEEO_DEFAULT_DNS": "internal-dns.corp.example:53"}):   # the MCP half of the same split: an off-allowlist default with the caller naming doh
+            with self.assertLogs("dnsgeeo.mcp", level="ERROR") as logs, self.assertRaises(ValueError) as cm:
+                fn(domains=["example.com"], doh=True)
+        self.assertIn("default resolver is not usable", str(cm.exception)); self.assertNotIn("doh=", str(cm.exception)); self.assertNotIn("internal-dns", str(cm.exception))
+        self.assertTrue(any("DNSGEEO_DEFAULT_DNS is unusable" in m for m in logs.output))
 
     def test_config_lines_split_like_bufio_scanlines(self):
         with tempfile.TemporaryDirectory() as d:
