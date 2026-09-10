@@ -97,13 +97,15 @@ class TarFilterTests(unittest.TestCase):
             def do_GET(self): self.send_response(200); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
             def log_message(self, *a): pass
         srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
-        cwd = os.getcwd(); d = tempfile.mkdtemp(); os.chdir(d)
+        cwd = os.getcwd(); d = tempfile.mkdtemp(); os.chdir(d); own_tmp = os.path.join(d, "tmp"); os.mkdir(own_tmp)
         try:
-            with patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{srv.server_port}/")):
+            # the extraction's own temp dir lives under a FRESH temp root: an escaping member would land in own_tmp, which is
+            # checked exactly (a walk over the whole system temp dir found residue of an earlier run against unfixed code)
+            with patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{srv.server_port}/")), patch.object(tempfile, "tempdir", own_tmp):
                 with self.assertRaises(Exception) as cm:   # the escaping member is REFUSED (tarfile.OutsideDestinationError surfaces as a failed refresh)
                     geoip_fetch.download_and_extract("GeoLite2-City", "k", os.path.join(d, "out", "city.mmdb"))
             self.assertIn("escaped.txt", str(cm.exception)); srv.shutdown()
-            found = [os.path.join(r, f) for base in (d, tempfile.gettempdir()) for r, _, fs in os.walk(base) for f in fs if f == "escaped.txt"]
+            found = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "escaped.txt"]
             self.assertEqual(found, [], found)
         finally:
             os.chdir(cwd)
@@ -310,7 +312,7 @@ class SupervisorTests(unittest.TestCase):
                 data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest); elapsed = time.monotonic() - t0
             self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not end the read: {elapsed:.1f}s")   # 1 s budget + the 1 s floor (8 s: a busy runner is not a defect), not the peer's 12 s (the socket timeout, 30 s, never decides it)
             # the cut surfaces inside http.client as IncompleteRead: the operator reads the budget's name and the remedy, not the peer
-            self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "cut" in m for m in logged), logged)
+            self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m for m in logged), logged)   # the budget named, by whichever arm ended it (under load the 1 s budget can be spent before the connect: the connect arm, not the cut); the rename-off mutant logs IncompleteRead with no budget named
             self.assertEqual(open(dest).read(), "good.example\n")
         srv.shutdown()
 

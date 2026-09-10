@@ -425,9 +425,9 @@ while kill -0 "$API_PID" 2>/dev/null; do
       break   # the stop landed INSIDE the probe: that is not a failed probe, it is the drain path
     else
       FAILS=$((FAILS + 1))
-      echo "warning: /health probe failed ($FAILS of $HEALTH_FAILS_MAX)" >&2
+      echo "warning: /health/deep probe failed ($FAILS of $HEALTH_FAILS_MAX)" >&2
       if [ "$FAILS" -ge "$HEALTH_FAILS_MAX" ]; then
-        echo "error: REST API is not answering /health; ending it so the restart policy brings a fresh one" >&2
+        echo "error: REST API is not answering /health/deep; ending it so the restart policy brings a fresh one" >&2
         kill_tree "$API_PID"   # the whole tree, deepest first — a bare kill of the parent orphans its children
         sleep 5 & wait $! || true   # BACKGROUND: a foreground sleep defers the TERM trap (the probe was moved off the foreground for the same reason)
         kill -9 "$API_PID" 2>/dev/null || true
