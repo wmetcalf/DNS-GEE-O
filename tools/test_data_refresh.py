@@ -244,7 +244,11 @@ def _geoip_opener_to(geoip_fetch, url):
     """geoip_fetch's production opener (watchdog and all), pointed at a local URL instead of MaxMind's."""
     import types
     orig = geoip_fetch._deadline_opener
-    return lambda w: types.SimpleNamespace(open=lambda req, timeout=None: orig(w).open(url, timeout=timeout))
+    def rebased(req):   # the production Request's headers AND its unredirected ones, on the local URL (a bare URL dropped both, and a header test saw nothing either way)
+        r = urllib.request.Request(url, headers=dict(getattr(req, "headers", {})))   # req.headers only: header_items() would fold the unredirected ones in and make them redirectable
+        for k, v in getattr(req, "unredirected_hdrs", {}).items(): r.add_unredirected_header(k, v)
+        return r
+    return lambda w: types.SimpleNamespace(open=lambda req, timeout=None: orig(w).open(rebased(req) if hasattr(req, "get_full_url") else url, timeout=timeout))
 
 
 class SupervisorTests(unittest.TestCase):
