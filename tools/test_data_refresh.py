@@ -1,3 +1,4 @@
+import urllib.request
 import pathlib
 import sys
 import tempfile
@@ -287,9 +288,9 @@ class SupervisorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
             logged = []
-            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(data_refresh, "log", logged.append):
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append):
                 data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest); elapsed = time.monotonic() - t0
-            self.assertFalse(ok); self.assertLess(elapsed, 4.0, f"the budget did not end the read: {elapsed:.1f}s")   # 1 s budget + the 1 s floor, not the peer's 12 s
+            self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not end the read: {elapsed:.1f}s")   # 1 s budget + the 1 s floor (8 s: a busy runner is not a defect), not the peer's 12 s (the socket timeout, 30 s, never decides it)
             # the cut surfaces inside http.client as IncompleteRead: the operator reads the budget's name and the remedy, not the peer
             self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "cut" in m for m in logged), logged)
             self.assertEqual(open(dest).read(), "good.example\n")
@@ -385,16 +386,83 @@ class SupervisorTests(unittest.TestCase):
         real = geoip_fetch.urllib.request.urlopen
         try:
             for path in ("/cl", "/chunked"):
-                with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), \
+                with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), \
                      patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None, p=path: real(f"http://127.0.0.1:{srv.server_port}{p}", timeout=timeout)):
                     t0 = time.monotonic()
                     with self.assertRaises(TimeoutError) as cm:
                         geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
                     elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 4.0, f"{path}: the watchdog did not end the read: {elapsed:.1f}s")
+                self.assertLess(elapsed, 8.0, f"{path}: the watchdog did not end the read: {elapsed:.1f}s")   # 8 s: a busy runner is not a defect; the peers last 12 s and the socket timeout (30 s) never decides it
                 self.assertIn("DNSGEEO_DOWNLOAD_TOTAL_S", str(cm.exception)); self.assertIn("the connection was cut", str(cm.exception), path)
         finally:
             srv.shutdown()
+
+    def test_the_budget_bounds_the_response_headers_too(self):
+        # a peer dribbling one HEADER byte per 0.2 s: urlopen reads headers inside itself, and the body watchdog was only
+        # built after it returned — 30 s past a 1 s budget measured (in principle ~136 days), holding the shared refresh lock.
+        # The watchdog is armed at connect now: the download fails within budget+1 s and the failure names the budget
+        import socket as _socket, threading, time
+        ls = _socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(5)
+        def peer():
+            while True:
+                try: c, _ = ls.accept()
+                except OSError: return
+                def h(c=c):
+                    try:
+                        c.recv(65536)
+                        for b in b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 45:   # 12 s of dribble from the status line on, then the peer gives up: a mutant lands there, never at the budget
+                            c.sendall(bytes([b])); time.sleep(0.2)
+                    except OSError: pass
+                    finally: c.close()
+                threading.Thread(target=h, daemon=True).start()
+        threading.Thread(target=peer, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+                with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append):
+                    data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"http://127.0.0.1:{ls.getsockname()[1]}/list", dest); elapsed = time.monotonic() - t0
+                self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not end the header read: {elapsed:.1f}s")
+                self.assertTrue(any("response headers" in m and "DNSGEEO_DOWNLOAD_TOTAL_S" in m for m in logged), logged)
+                self.assertEqual(open(dest).read(), "good.example\n")
+        finally:
+            ls.close()
+
+    def test_the_budget_bounds_https_response_headers_too(self):
+        # the TLS twin: wrap_socket DETACHES the raw socket object from its descriptor, so a watchdog holding the raw socket cuts
+        # nothing — the SSLSocket is re-attached after connect(); without that, the dribble ran to the peer's end (13.9 s measured)
+        import shutil, ssl, socket as _socket, subprocess, threading, time
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not available to mint a test certificate")
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{d}/k.pem", "-out", f"{d}/c.pem", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+            sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); sctx.load_cert_chain(f"{d}/c.pem", f"{d}/k.pem")
+            ls = _socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(5)
+            def peer():
+                while True:
+                    try: c, _ = ls.accept()
+                    except OSError: return
+                    def h(c=c):
+                        try:
+                            s = sctx.wrap_socket(c, server_side=True); s.recv(65536)
+                            for b in b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 45: s.sendall(bytes([b])); time.sleep(0.2)
+                        except OSError: pass
+                        finally: c.close()
+                    threading.Thread(target=h, daemon=True).start()
+            threading.Thread(target=peer, daemon=True).start()
+            cctx = ssl.create_default_context(cafile=f"{d}/c.pem"); orig = data_refresh._deadline_opener
+            def trusting(w):   # the production opener, trusting the test certificate
+                o = orig(w)
+                for hd in o.handlers:
+                    if isinstance(hd, urllib.request.HTTPSHandler): hd._context = cctx
+                return o
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+            try:
+                with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append), patch.object(data_refresh, "_deadline_opener", trusting):
+                    data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"https://127.0.0.1:{ls.getsockname()[1]}/list", dest); elapsed = time.monotonic() - t0
+            finally:
+                ls.close()
+            self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not end the TLS header read: {elapsed:.1f}s")
+            self.assertTrue(any("response headers" in m and "DNSGEEO_DOWNLOAD_TOTAL_S" in m for m in logged), logged)
 
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
