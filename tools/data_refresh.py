@@ -119,8 +119,15 @@ def _deadline_opener(watchdog):
         class Conn(cls):
             def __init__(self, *a, **k):
                 super().__init__(*a, **k)
-                self._create_connection = lambda *ca, **ck: self._attach(socket.create_connection(*ca, **ck))
-            def _attach(self, sock):
+                self._create_connection = self._connect
+            def _connect(self, address, timeout=None, source_address=None):
+                # the TCP connect runs BEFORE there is a socket to cut: it gets what is left of the budget (+1 s, like the
+                # timer) as its timeout instead of the full socket timeout, and none at all once the budget is spent (a
+                # redirect hop past the deadline). Name resolution stays the resolver's own timeouts (getaddrinfo cannot be cut)
+                remaining = watchdog.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("the download budget (DNSGEEO_DOWNLOAD_TOTAL_S) is spent before the connection is made")
+                sock = socket.create_connection(address, min(timeout, remaining + 1.0) if timeout is not None else remaining + 1.0, source_address)
                 watchdog.attach(sock); return sock
             def connect(self):
                 if hasattr(self, "_context"):   # HTTPS: the wrap DETACHES the raw socket object (its descriptor moves to the SSLSocket), so a timer
@@ -222,6 +229,8 @@ def download_url(url, dest_path):
             except (OSError, http.client.HTTPException):   # the cut mid-headers surfaces as RemoteDisconnected / BadStatusLine / a URLError: name the budget
                 if watchdog.fired:
                     raise TimeoutError(f"response headers of {url} still not complete after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut (connect, TLS handshake or headers)") from None
+                if time.monotonic() > watchdog.deadline:   # a connect (or a name lookup) that outlived the budget: no socket was ever there to cut
+                    raise TimeoutError(f"no connection to {url} within {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S): connect or name resolution") from None
                 raise
             with response:
                 ctype = (response.headers.get("Content-Type") or "").lower()

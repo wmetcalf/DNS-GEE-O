@@ -531,6 +531,26 @@ class SupervisorTests(unittest.TestCase):
         finally:
             gc.enable(); srv.shutdown()
 
+    def test_the_budget_bounds_the_tcp_connect_too(self):
+        # the connect runs before there is a socket to cut: a black-hole peer (TEST-NET-1) took the full socket timeout (30 s
+        # here, 180 s deployed) per address, outside the budget. It gets what is left of the budget instead, and the failure names it
+        import socket as _socket, time
+        probe = _socket.socket(); probe.settimeout(1.0)
+        try:
+            probe.connect(("192.0.2.1", 9)); probe.close(); self.skipTest("192.0.2.1:9 answered: no black hole on this network")
+        except _socket.timeout:
+            pass
+        except OSError as exc:
+            self.skipTest(f"192.0.2.1 is not a black hole here: {exc}")
+        finally:
+            probe.close()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append):
+                t0 = time.monotonic(); ok = data_refresh.download_url("http://192.0.2.1:9/list", dest); elapsed = time.monotonic() - t0
+            self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not bound the connect: {elapsed:.1f}s")
+            self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "connect" in m for m in logged), logged)
+
     def test_a_socket_attached_after_the_cut_is_cut_at_once(self):
         # a redirect hop (or the SSLSocket replacing a cut raw one) arriving after the timer fired: never left unwatched
         import socket as _socket

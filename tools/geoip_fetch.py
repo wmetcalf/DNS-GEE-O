@@ -107,8 +107,15 @@ def _deadline_opener(watchdog):
         class Conn(cls):
             def __init__(self, *a, **k):
                 super().__init__(*a, **k)
-                self._create_connection = lambda *ca, **ck: self._attach(socket.create_connection(*ca, **ck))
-            def _attach(self, sock):
+                self._create_connection = self._connect
+            def _connect(self, address, timeout=None, source_address=None):
+                # the TCP connect runs BEFORE there is a socket to cut: it gets what is left of the budget (+1 s, like the
+                # timer) as its timeout instead of the full socket timeout, and none at all once the budget is spent (a
+                # redirect hop past the deadline). Name resolution stays the resolver's own timeouts (getaddrinfo cannot be cut)
+                remaining = watchdog.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("the download budget (DNSGEEO_DOWNLOAD_TOTAL_S) is spent before the connection is made")
+                sock = socket.create_connection(address, min(timeout, remaining + 1.0) if timeout is not None else remaining + 1.0, source_address)
                 watchdog.attach(sock); return sock
             def connect(self):
                 if hasattr(self, "_context"):
@@ -156,6 +163,8 @@ def download_and_extract(edition_id, license_key, dest_path):
             except (OSError, http.client.HTTPException):
                 if watchdog.fired:
                     raise TimeoutError(f"{edition_id} response headers still not complete after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut (connect, TLS handshake or headers)") from None
+                if time.monotonic() > watchdog.deadline:
+                    raise TimeoutError(f"no connection for {edition_id} within the DNSGEEO_DOWNLOAD_TOTAL_S budget: connect or name resolution") from None
                 raise
             # chunked with a wall-clock cap (the socket timeout bounds each recv, not a trickle),
             # and the byte count checked against Content-Length: read1 returns b'' on a short
