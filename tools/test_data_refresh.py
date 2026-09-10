@@ -519,17 +519,25 @@ class SupervisorTests(unittest.TestCase):
             def do_GET(self): self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
             def log_message(self, *a): pass
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
-        def live_ssl_sockets():
-            gc.collect(); return sum(1 for o in gc.get_objects() if isinstance(o, ssl.SSLSocket) and o.fileno() != -1)
+        from tools import geoip_fetch
+        def open_fds():   # the process's descriptors, with the cyclic collector OFF: a gc.collect() before counting reclaimed the leak and passed the test with the fix reverted
+            return len(os.listdir("/proc/self/fd"))
         try:
-            gc.disable(); before = live_ssl_sockets()
+            gc.disable()
             with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(data_refresh, "log", lambda m: None):
                 dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
+                before = open_fds()
                 for _ in range(5):
                     self.assertFalse(data_refresh.download_url(f"https://127.0.0.1:{srv.server_port}/list", dest))
-            self.assertEqual(live_ssl_sockets(), before, "a failed handshake left its SSLSocket open")
+                self.assertEqual(open_fds(), before, "a failed handshake left its socket open (data_refresh)")
+                with patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"https://127.0.0.1:{srv.server_port}/")):
+                    before = open_fds()
+                    for _ in range(5):
+                        with self.assertRaises(Exception):
+                            geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
+                    self.assertEqual(open_fds(), before, "a failed handshake left its socket open (geoip_fetch)")
         finally:
-            gc.enable(); srv.shutdown()
+            gc.enable(); gc.collect(); srv.shutdown()
 
     def test_the_budget_bounds_the_tcp_connect_too(self):
         # the connect runs before there is a socket to cut: a black-hole peer (TEST-NET-1) took the full socket timeout (30 s
@@ -550,6 +558,42 @@ class SupervisorTests(unittest.TestCase):
                 t0 = time.monotonic(); ok = data_refresh.download_url("http://192.0.2.1:9/list", dest); elapsed = time.monotonic() - t0
             self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not bound the connect: {elapsed:.1f}s")
             self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "connect" in m for m in logged), logged)
+
+    def test_every_address_shares_the_one_budget(self):
+        # socket.create_connection gave EVERY resolved address the same timeout: 4 black-holed addresses on a 5 s budget took 24 s
+        import socket as _socket, time
+        probe = _socket.socket(); probe.settimeout(1.0)
+        try:
+            probe.connect(("192.0.2.1", 9)); probe.close(); self.skipTest("192.0.2.1:9 answered: no black hole on this network")
+        except _socket.timeout:
+            pass
+        except OSError as exc:
+            self.skipTest(f"192.0.2.1 is not a black hole here: {exc}")
+        finally:
+            probe.close()
+        four = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (f"192.0.2.{i}", 9)) for i in (1, 2, 3, 4)]
+        with tempfile.TemporaryDirectory() as d, patch.object(data_refresh.socket, "getaddrinfo", lambda *a, **k: four):
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append):
+                t0 = time.monotonic(); ok = data_refresh.download_url("http://four.invalid:9/list", dest); elapsed = time.monotonic() - t0
+            self.assertFalse(ok); self.assertLess(elapsed, 6.0, f"four addresses did not share the budget: {elapsed:.1f}s")   # one attempt of budget+1, then the budget is spent; not 4 x 2 s
+            self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m for m in logged), logged)
+
+    def test_a_late_answer_past_the_deadline_keeps_its_own_error(self):
+        # the timer fires a second after the deadline: an HTTP 403 delivered in that second was relabelled 'no connection ... name resolution' with the status gone
+        import http.server, threading, time
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): time.sleep(1.4); self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+                with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append):
+                    self.assertFalse(data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest))
+                self.assertTrue(any("403" in m for m in logged), logged); self.assertFalse(any("name resolution" in m for m in logged), logged)
+        finally:
+            srv.shutdown()
 
     def test_a_socket_attached_after_the_cut_is_cut_at_once(self):
         # a redirect hop (or the SSLSocket replacing a cut raw one) arriving after the timer fired: never left unwatched

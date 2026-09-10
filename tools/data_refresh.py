@@ -121,14 +121,26 @@ def _deadline_opener(watchdog):
                 super().__init__(*a, **k)
                 self._create_connection = self._connect
             def _connect(self, address, timeout=None, source_address=None):
-                # the TCP connect runs BEFORE there is a socket to cut: it gets what is left of the budget (+1 s, like the
-                # timer) as its timeout instead of the full socket timeout, and none at all once the budget is spent (a
-                # redirect hop past the deadline). Name resolution stays the resolver's own timeouts (getaddrinfo cannot be cut)
-                remaining = watchdog.deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("the download budget (DNSGEEO_DOWNLOAD_TOTAL_S) is spent before the connection is made")
-                sock = socket.create_connection(address, min(timeout, remaining + 1.0) if timeout is not None else remaining + 1.0, source_address)
-                watchdog.attach(sock); return sock
+                # the TCP connect runs BEFORE there is a socket to cut: each address attempt gets what is left of the budget
+                # (+1 s, like the timer) as its timeout, re-read per attempt — socket.create_connection gave EVERY resolved
+                # address the same timeout (8 addresses for raw.githubusercontent.com: 4.8x the budget measured with 4) —
+                # and none at all once the budget is spent. Name resolution stays the resolver's own timeouts (getaddrinfo cannot be cut)
+                host, port = address; err = None
+                for family, kind, proto, _, sockaddr in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+                    remaining = watchdog.deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("the download budget (DNSGEEO_DOWNLOAD_TOTAL_S) is spent before the connection is made")
+                    sock = socket.socket(family, kind, proto)
+                    try:
+                        sock.settimeout(min(timeout, remaining + 1.0) if timeout is not None else remaining + 1.0)
+                        if source_address:
+                            sock.bind(source_address)
+                        sock.connect(sockaddr)
+                        sock.settimeout(timeout)   # the request's own per-recv timeout from here; the watchdog bounds the rest
+                    except OSError as exc:
+                        err = exc; sock.close(); continue
+                    watchdog.attach(sock); return sock
+                raise err if err is not None else OSError(f"no address for {host}")
             def connect(self):
                 if hasattr(self, "_context"):   # HTTPS: the wrap DETACHES the raw socket object (its descriptor moves to the SSLSocket), so a timer
                     real = self._context        # firing inside the handshake shut a dead descriptor and cut nothing, then never re-armed: the
@@ -229,7 +241,7 @@ def download_url(url, dest_path):
             except (OSError, http.client.HTTPException):   # the cut mid-headers surfaces as RemoteDisconnected / BadStatusLine / a URLError: name the budget
                 if watchdog.fired:
                     raise TimeoutError(f"response headers of {url} still not complete after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut (connect, TLS handshake or headers)") from None
-                if time.monotonic() > watchdog.deadline:   # a connect (or a name lookup) that outlived the budget: no socket was ever there to cut
+                if watchdog.sock is None and time.monotonic() > watchdog.deadline:   # NO socket was ever there to cut and the budget is over: a connect (or a name lookup) outlived it — a 403 answered in the second before the timer fires is not that
                     raise TimeoutError(f"no connection to {url} within {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S): connect or name resolution") from None
                 raise
             with response:
