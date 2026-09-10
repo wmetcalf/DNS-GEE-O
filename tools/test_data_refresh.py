@@ -67,7 +67,8 @@ class ContentLengthTests(unittest.TestCase):
                              ("100, 200", b"x" * 100, False), (None, b"x" * 60, True)):
             out = io.BytesIO()
             try:
-                data_refresh._copy_with_deadline(self._R(body, cl), out, "u", 16); accepted = True
+                with data_refresh.hard_deadline(time.monotonic() + 30) as wd:
+                    data_refresh._copy_with_deadline(self._R(body, cl), out, "u", 16, watchdog=wd); accepted = True
             except OSError:
                 accepted = False
             self.assertEqual(accepted, ok, (cl, len(body)))
@@ -333,17 +334,15 @@ class SupervisorTests(unittest.TestCase):
             def getheader(s, k): return "13" if k == "Content-Length" else None
             def read1(s, n): return s.chunks.pop(0)
         out = io.BytesIO()
-        orig_init = data_refresh.hard_deadline.__init__
-        def fired_init(self, response, deadline):
-            orig_init(self, response, deadline); self.sock = None; self.fired = True   # as if the cut had just landed
-        with patch.object(data_refresh.hard_deadline, "__init__", fired_init):
-            data_refresh._copy_with_deadline(_Resp(), out, "http://x/list")   # must NOT raise
+        def fired():   # as if the cut had just landed
+            wd = data_refresh.hard_deadline(time.monotonic() + 30); wd.fired = True; return wd
+        data_refresh._copy_with_deadline(_Resp(), out, "http://x/list", watchdog=fired())   # must NOT raise
         self.assertEqual(out.getvalue(), b"good.example\n")
         class _Short(_Resp):
             def __init__(s): super().__init__(); s.chunks = [b"good.exa", b""]
-        with patch.object(data_refresh.hard_deadline, "__init__", fired_init), self.assertRaises(TimeoutError) as cm:
-            data_refresh._copy_with_deadline(_Short(), io.BytesIO(), "http://x/list")   # a short one is refused BY THE WATCHDOG ARM (named as the budget, not as a truncation)
-        self.assertIn("cut mid-body", str(cm.exception))
+        with self.assertRaises(TimeoutError) as cm:
+            data_refresh._copy_with_deadline(_Short(), io.BytesIO(), "http://x/list", watchdog=fired())   # a short one is refused BY THE WATCHDOG ARM (named as the budget, not as a truncation)
+        self.assertIn("cut before the body was complete", str(cm.exception))
 
     def test_geoip_fetch_keeps_a_whole_archive_and_refuses_a_cut_one(self):
         # the geoip twin of the same arm: pinned by nothing until now (reverting it left the suite green)
@@ -360,8 +359,8 @@ class SupervisorTests(unittest.TestCase):
             def __enter__(s): return s
             def __exit__(s, *a): return False
         orig_init = geoip_fetch.hard_deadline.__init__
-        def fired_init(self, response, deadline):
-            orig_init(self, response, deadline); self.sock = None; self.fired = True
+        def fired_init(self, deadline):
+            orig_init(self, deadline); self.fired = True
         with tempfile.TemporaryDirectory() as d:
             dest = os.path.join(d, "GeoLite2-City.mmdb")
             with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch, "_deadline_opener", lambda w: types.SimpleNamespace(open=lambda req, timeout=None: _Resp(archive, str(len(archive))))):
@@ -370,7 +369,7 @@ class SupervisorTests(unittest.TestCase):
             for body, cl in ((archive[:-5], str(len(archive))), (archive, None)):   # short; close-delimited (a fragment is a fragment)
                 with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch, "_deadline_opener", lambda w, b=body, c=cl: types.SimpleNamespace(open=lambda req, timeout=None: _Resp(b, c))), self.assertRaises(TimeoutError) as cm:
                     geoip_fetch.download_and_extract("GeoLite2-ASN", "key", os.path.join(d, "asn.mmdb"))
-                self.assertIn("cut mid-body", str(cm.exception))
+                self.assertIn("cut before the body was complete", str(cm.exception))
 
     def test_the_geoip_watchdog_timer_ends_a_trickle_and_names_the_budget(self):
         # the TIMER itself, live (the test above sets `fired` by hand and sock=None, so it reaches neither the timer nor the
@@ -602,6 +601,48 @@ class SupervisorTests(unittest.TestCase):
         finally:
             srv.shutdown()
 
+    def test_a_redirect_off_http_is_refused_not_followed_unwatched(self):
+        # a 302 to ftp:// went to urllib's FTPHandler, which the watchdog never sees: elapsed tracked the socket timeout (180 s
+        # deployed), the refresh lock held, and the log blamed a cut that ended nothing
+        import http.server, threading, time
+        from tools import geoip_fetch
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): self.send_response(302); self.send_header("Location", "ftp://192.0.2.1/list"); self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+                with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "2", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(data_refresh, "log", logged.append):
+                    t0 = time.monotonic(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest); elapsed = time.monotonic() - t0
+                self.assertFalse(ok); self.assertLess(elapsed, 3.0, f"the ftp hop was followed: {elapsed:.1f}s"); self.assertTrue(any("ftp:// URL refused" in m for m in logged), logged)
+                with patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "2", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{srv.server_port}/")):
+                    t0 = time.monotonic()
+                    with self.assertRaises(Exception) as cm:
+                        geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
+                    self.assertLess(time.monotonic() - t0, 3.0); self.assertIn("ftp:// URL refused", str(cm.exception))
+        finally:
+            srv.shutdown()
+
+    def test_geoip_closes_the_response_on_a_conflicting_content_length(self):
+        # declared_length() raised before `with response:` and left the socket open, once per refusal (the twin judged it inside)
+        import gc, http.server, threading
+        from tools import geoip_fetch
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): self.send_response(200); self.send_header("Content-Length", "100"); self.send_header("Content-Length", "200"); self.end_headers(); self.wfile.write(b"x" * 100)
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            gc.disable()
+            with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{srv.server_port}/")):
+                before = len(os.listdir("/proc/self/fd"))
+                for _ in range(5):
+                    with self.assertRaises(OSError):
+                        geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
+                self.assertLessEqual(len(os.listdir("/proc/self/fd")), before + 1, "a conflicting Content-Length left the response open")
+        finally:
+            gc.enable(); gc.collect(); srv.shutdown()
+
     def test_a_late_answer_past_the_deadline_keeps_its_own_error(self):
         # the timer fires a second after the deadline: an HTTP 403 delivered in that second was relabelled 'no connection ... name resolution' with the status gone
         import http.server, threading, time
@@ -623,7 +664,7 @@ class SupervisorTests(unittest.TestCase):
         import socket as _socket
         a, b = _socket.socketpair()
         try:
-            wd = data_refresh.hard_deadline(None, time.monotonic() + 100); wd.fired = True
+            wd = data_refresh.hard_deadline(time.monotonic() + 100); wd.fired = True
             with wd:
                 wd.attach(a)
             a.settimeout(2); b.settimeout(2)

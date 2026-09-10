@@ -7,6 +7,8 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -26,12 +28,11 @@ class hard_deadline:
     to end the connection from outside the read. Nothing to do when the response has no socket underneath
     (a test double). `fired` says the watchdog, not the peer, ended the read."""
 
-    def __init__(self, response, deadline):   # the twin of data_refresh.hard_deadline (this script runs standalone, as a child): keep them in step
-        self.sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    def __init__(self, deadline):   # the twin of data_refresh.hard_deadline (this script runs standalone, as a child): keep them in step
+        self.sock = None   # attached by the opener's connection the moment it exists (attach()); nothing else arms this
         self.deadline = deadline
         self.fired = False
         self.timer = None
-        self.entered = False
 
     @property
     def delay(self):
@@ -41,9 +42,9 @@ class hard_deadline:
         """The socket to cut, as soon as it exists (armed at connect: the response headers are read inside urlopen, and a
         peer dribbling header bytes held the child for as long as it liked); re-attached after a TLS wrap."""
         self.sock = sock
-        if self.fired:
+        if self.fired:   # the budget is already over (a redirect hop, or a socket that replaced a cut one): this one is cut at once, never left unwatched
             self._cut(); return
-        if self.entered and self.timer is None:
+        if self.timer is None:
             self._arm()
 
     def _arm(self):
@@ -57,9 +58,6 @@ class hard_deadline:
             pass
 
     def __enter__(self):
-        self.entered = True
-        if self.sock is not None and self.timer is None:
-            self._arm()
         return self
 
     def __exit__(self, *exc):
@@ -152,7 +150,13 @@ def _deadline_opener(watchdog):
         def http_open(self, req): return self.do_open(attaching(http.client.HTTPConnection), req)
     class HS(urllib.request.HTTPSHandler):
         def https_open(self, req): return self.do_open(attaching(http.client.HTTPSConnection), req, context=self._context)
-    return urllib.request.build_opener(H, HS)
+    class R(urllib.request.HTTPRedirectHandler):   # a redirect off HTTP(S) (ftp://, file://) went to a handler with no watchdog: refused
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+            if scheme not in ("http", "https"):
+                raise urllib.error.HTTPError(newurl, code, f"redirect to a {scheme}:// URL refused (only HTTP and HTTPS are downloaded)", headers, fp)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    return urllib.request.build_opener(H, HS, R)
 
 
 def download_and_extract(edition_id, license_key, dest_path):
@@ -172,7 +176,7 @@ def download_and_extract(edition_id, license_key, dest_path):
 
         req = urllib.request.Request(url, headers=headers)
         deadline = time.monotonic() + download_total_budget()
-        watchdog = hard_deadline(None, deadline)   # armed at connect: one budget for connect, headers and body
+        watchdog = hard_deadline(deadline)   # armed at connect: one budget for connect, headers and body
         with watchdog, open(archive_path, "wb") as out_file:
             try:
                 response = _deadline_opener(watchdog).open(req, timeout=download_timeout())
@@ -185,10 +189,10 @@ def download_and_extract(edition_id, license_key, dest_path):
             # chunked with a wall-clock cap (the socket timeout bounds each recv, not a trickle),
             # and the byte count checked against Content-Length: read1 returns b'' on a short
             # body where read() raised IncompleteRead
-            declared = response.getheader("Content-Length")
-            expected = declared_length(declared, url)
             total = 0
-            with response:
+            with response:   # the length is judged INSIDE the with: a conflicting Content-Length raised before it and left the socket open (the twin closes it)
+                declared = response.getheader("Content-Length")
+                expected = declared_length(declared, url)
                 try:
                     while True:
                         buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)
@@ -206,7 +210,7 @@ def download_and_extract(edition_id, license_key, dest_path):
                         raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut") from None
                     raise
                 if watchdog.fired and (expected is None or total != expected):   # a close-delimited body reads the cut as a clean EOF; a Content-Length body that arrived whole is whole
-                    raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut mid-body") from None
+                    raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut before the body was complete") from None
             if expected is not None and total != expected:
                 raise IOError(f"truncated {edition_id} archive: {total} of {expected} bytes")
         with tarfile.open(archive_path, "r:gz") as tar:

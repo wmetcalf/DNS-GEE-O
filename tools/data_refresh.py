@@ -10,6 +10,8 @@ import tempfile
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -65,17 +67,16 @@ class hard_deadline:
     keeps a chunk-size line alive — a socket timeout bounds each recv, not the trickle (one byte per
     0.5 s held a 2 s budget for 20 s in the test, indefinitely in principle) — so the only hard stop is
     to end the connection from outside the read. Nothing to do when the response has no socket underneath
-    (a test double). `fired` says the watchdog, not the peer, ended the read.
-    Armed at CONNECT when built without a response (`attach` from the opener below): the response headers are
-    read inside urlopen, and a peer dribbling one header byte per recv kept download_url inside it for as long
-    as it liked — the body watchdog was only built after urlopen returned — while the shared refresh lock was held."""
+    `fired` says the watchdog, not the peer, ended the read.
+    Armed at CONNECT (`attach` from the opener below, the one arming path): the response headers are read inside
+    urlopen, and a peer dribbling one header byte per recv kept download_url inside it for as long as it liked —
+    a body watchdog built after urlopen returned — while the shared refresh lock was held."""
 
-    def __init__(self, response, deadline):
-        self.sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    def __init__(self, deadline):
+        self.sock = None   # attached by the opener's connection the moment it exists (attach()); nothing else arms this
         self.deadline = deadline
         self.fired = False
         self.timer = None
-        self.entered = False
 
     @property
     def delay(self):
@@ -87,7 +88,7 @@ class hard_deadline:
         self.sock = sock
         if self.fired:   # the budget is already over (a redirect hop, or a socket that replaced a cut one): this one is cut at once, never left unwatched
             self._cut(); return
-        if self.entered and self.timer is None:
+        if self.timer is None:
             self._arm()
 
     def _arm(self):
@@ -101,9 +102,6 @@ class hard_deadline:
             pass
 
     def __enter__(self):
-        self.entered = True
-        if self.sock is not None and self.timer is None:
-            self._arm()
         return self
 
     def __exit__(self, *exc):
@@ -164,17 +162,23 @@ def _deadline_opener(watchdog):
         def http_open(self, req): return self.do_open(attaching(http.client.HTTPConnection), req)
     class HS(urllib.request.HTTPSHandler):
         def https_open(self, req): return self.do_open(attaching(http.client.HTTPSConnection), req, context=self._context)
-    return urllib.request.build_opener(H, HS)
+    class R(urllib.request.HTTPRedirectHandler):   # a redirect off HTTP(S) (ftp://, file://) went to a handler with no watchdog: refused
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+            if scheme not in ("http", "https"):
+                raise urllib.error.HTTPError(newurl, code, f"redirect to a {scheme}:// URL refused (only HTTP and HTTPS are downloaded)", headers, fp)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    return urllib.request.build_opener(H, HS, R)
 
 
-def _copy_with_deadline(response, out, url, chunk=1 << 20, watchdog=None):
+def _copy_with_deadline(response, out, url, chunk=1 << 20, *, watchdog):
     """Copy the body in bounded reads under the wall-clock budget, and REFUSE a truncated body:
     read1() returns b'' on a short Content-Length body where read() raised IncompleteRead, so
     the byte count is checked against the declared length — a fragment must never replace a
     good file. A transfer that completes just past the budget is kept (only pending data is
-    abandoned). With a watchdog passed in (download_url's, armed at connect), its deadline is
-    the budget: the headers already spent part of it."""
-    deadline = watchdog.deadline if watchdog is not None else time.monotonic() + download_total_budget()
+    abandoned). The watchdog is download_url's, armed at connect: its deadline is the budget, and
+    the headers already spent part of it."""
+    deadline = watchdog.deadline
     declared = response.getheader("Content-Length") if hasattr(response, "getheader") else None
     # http.client keeps a header's trailing whitespace ("100 ") and joins REPEATED headers ("100, 100"):
     # both are valid lengths; two DIFFERENT values are not a length at all and the body cannot be trusted
@@ -183,8 +187,7 @@ def _copy_with_deadline(response, out, url, chunk=1 << 20, watchdog=None):
         raise OSError(f"{url}: conflicting Content-Length headers {values}; refusing the body")
     expected = int(values[0]) if values and values[0].isdigit() else None
     total = 0
-    import contextlib
-    with (contextlib.nullcontext(watchdog) if watchdog is not None else hard_deadline(response, deadline)) as watchdog:
+    if True:   # (the block below was a with-statement over a second watchdog; the one arming path is the opener's attach)
         try:
             while True:
                 buf = response.read1(chunk) if hasattr(response, "read1") else response.read(chunk)
@@ -204,7 +207,7 @@ def _copy_with_deadline(response, out, url, chunk=1 << 20, watchdog=None):
         if watchdog.fired and (expected is None or total != expected):
             # a close-delimited body (no Content-Length, not chunked) reads the cut as a clean EOF: a fragment must never replace a good
             # file. A Content-Length body that arrived whole is whole, even if the watchdog fired in the instant after its last read
-            raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut mid-body") from None
+            raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut before the body was complete") from None
     if expected is not None and total != expected:
         raise IOError(f"truncated body from {url}: {total} of {expected} bytes")
 
@@ -238,7 +241,7 @@ def download_url(url, dest_path):
         req = urllib.request.Request(url, headers={"User-Agent": "dnsgeeo/1.0"})
         # own the descriptor FIRST: if urlopen raised before os.fdopen ran, the fd was leaked
         # (the temp unlinked but pinned as "(deleted)") once per failed download
-        watchdog = hard_deadline(None, time.monotonic() + download_total_budget())   # armed at connect (see the class)
+        watchdog = hard_deadline(time.monotonic() + download_total_budget())   # armed at connect (see the class)
         with os.fdopen(fd, "wb") as out, watchdog:
             try:
                 response = _deadline_opener(watchdog).open(req, timeout=download_timeout())
