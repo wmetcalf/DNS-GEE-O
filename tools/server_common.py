@@ -253,6 +253,8 @@ _DB_FLAG = {"city-db": "--city-db", "asn-db": "--asn-db", "lolfsaas-db": "--lolf
 _DB_VERDICT: Dict[tuple, Optional[str]] = {}   # (key, path, mtime_ns, size) -> None (the binary opened it) or why it exits; one probe per file version
 _DB_UNAVAILABLE: Dict[tuple, tuple] = {}   # ident -> (monotonic, why): a probe that could not RUN, remembered for _DB_UNAVAILABLE_S so a wedged
 _DB_UNAVAILABLE_S = 10.0                   # binary costs ONE probe per window, not one per queued request (40 workers x 30 s serialised behind the lock)
+_DB_REFUSAL_RETRY_S = 300.0                # a REFUSAL is re-probed after this long: the Go runtime exits 2 on a transient fault too (memory, a pid limit), and a
+                                           # verdict cached by file identity would have rejected a valid database forever; a pass is kept for the file version
 _DB_PROBE_LOCK = threading.Lock()
 
 
@@ -311,6 +313,9 @@ def _check_db(key: str, path: str, src: str) -> None:
         raise BinaryConfigError(f"{src}={path} cannot be read ({exc.strerror}); the binary exits on it") from exc
     ident = (key, path, st.st_mtime_ns, st.st_size)
     with _DB_PROBE_LOCK:   # one probe per new file version, not one per concurrent request
+        cached = _DB_VERDICT.get(ident)
+        if cached is not None and cached[0] and time.monotonic() - cached[1] >= _DB_REFUSAL_RETRY_S:
+            del _DB_VERDICT[ident]   # a refusal old enough to be a transient fault: one ~11 ms probe per window says whether it still stands
         if ident not in _DB_VERDICT:
             recent = _DB_UNAVAILABLE.get(ident)
             if recent and time.monotonic() - recent[0] < _DB_UNAVAILABLE_S:   # a probe just hung or was killed: refuse without repeating it
@@ -319,7 +324,7 @@ def _check_db(key: str, path: str, src: str) -> None:
             if len(_DB_VERDICT) >= 64:
                 _DB_VERDICT.clear()
             try:
-                _DB_VERDICT[ident] = _probe_db(key, path)   # the binary's verdict, either way, is what gets cached
+                _DB_VERDICT[ident] = (_probe_db(key, path), time.monotonic())   # the binary's verdict, either way, is what gets cached (a refusal with its time)
                 _DB_UNAVAILABLE.pop(ident, None)
             except _ProbeUnavailable as exc:   # a probe that judged nothing says nothing about the file: refuse THIS request; remember a hang or a kill briefly
                 if exc.memo:
@@ -327,7 +332,7 @@ def _check_db(key: str, path: str, src: str) -> None:
                         _DB_UNAVAILABLE.clear()
                     _DB_UNAVAILABLE[ident] = (time.monotonic(), str(exc))
                 raise BinaryConfigError(f"{src}={path}: {exc}") from exc
-        verdict = _DB_VERDICT[ident]
+        verdict = _DB_VERDICT[ident][0]
     if verdict:
         raise BinaryConfigError(f"{src}={path}: {verdict}")
 

@@ -123,7 +123,7 @@ def download_and_extract(edition_id, license_key, dest_path):
                     if watchdog.fired:
                         raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut") from None
                     raise
-                if watchdog.fired:   # a close-delimited body reads the cut as a clean EOF
+                if watchdog.fired and (expected is None or total != expected):   # a close-delimited body reads the cut as a clean EOF; a Content-Length body that arrived whole is whole
                     raise TimeoutError(f"{edition_id} archive still arriving after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut mid-body") from None
             if expected is not None and total != expected:
                 raise IOError(f"truncated {edition_id} archive: {total} of {expected} bytes")

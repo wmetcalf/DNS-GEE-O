@@ -764,6 +764,26 @@ class Round36Tests(unittest.TestCase):
             self.assertIn("/health", open(out).read())   # the stub interpreter was the one invoked, with the probe
             self.assertEqual(subprocess.run(["sh", "-n", os.path.join(os.path.dirname(__file__), "healthcheck.sh")]).returncode, 0)
 
+    def test_a_probe_refusal_is_retried_after_a_while_but_a_pass_is_kept(self):
+        # the Go runtime exits 2 on a transient fault too: a refusal cached by file identity rejected a valid database forever
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "city.mmdb"); open(db, "wb").write(b"x")
+            server_common._DB_VERDICT.clear(); server_common._DB_UNAVAILABLE.clear()
+            verdicts = ["cannot allocate memory", None]; probes = []
+            def fake_probe(key, path): probes.append(1); return verdicts.pop(0)
+            with patch.object(server_common, "_probe_db", fake_probe):
+                with patch.object(server_common, "_DB_REFUSAL_RETRY_S", 1e9):
+                    with self.assertRaises(server_common.BinaryConfigError): server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")   # probed once: refused
+                    with self.assertRaises(server_common.BinaryConfigError): server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")   # inside the window: the cached refusal, no probe
+                    self.assertEqual(len(probes), 1)
+                with patch.object(server_common, "_DB_REFUSAL_RETRY_S", 0.0):
+                    server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")   # the window has passed: re-probed, passes
+                    self.assertEqual(len(probes), 2)
+                    server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")   # a pass is kept for the file version even with the window at zero
+                    self.assertEqual(len(probes), 2)
+            server_common._DB_VERDICT.clear()
+
     def test_databases_are_judged_by_the_binary_itself(self):
         # every database the binary will open is probed with the BINARY (one IP-literal resolve, cached per file version):
         # a mirror of geoip2.Open / json.Unmarshal diverged a round (MMDB metadata, key case, duplicate keys, int64, a BOM,

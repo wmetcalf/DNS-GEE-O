@@ -122,7 +122,9 @@ def _copy_with_deadline(response, out, url, chunk=1 << 20):
             if watchdog.fired:
                 raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut") from None
             raise
-        if watchdog.fired:   # a close-delimited body (no Content-Length, not chunked) reads the cut as a clean EOF: a fragment must never replace a good file
+        if watchdog.fired and (expected is None or total != expected):
+            # a close-delimited body (no Content-Length, not chunked) reads the cut as a clean EOF: a fragment must never replace a good
+            # file. A Content-Length body that arrived whole is whole, even if the watchdog fired in the instant after its last read
             raise TimeoutError(f"body of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut mid-body") from None
     if expected is not None and total != expected:
         raise IOError(f"truncated body from {url}: {total} of {expected} bytes")

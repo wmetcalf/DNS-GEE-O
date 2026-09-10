@@ -313,6 +313,25 @@ class SupervisorTests(unittest.TestCase):
             self.assertFalse(ok); self.assertEqual(open(dest).read(), "good.example\n")
         srv.shutdown()
 
+    def test_a_whole_content_length_body_is_kept_even_if_the_watchdog_fired_at_the_last_instant(self):
+        # the watchdog can fire in the instant after the last read of a body that arrived whole: a complete Content-Length body is complete
+        import io
+        class _Resp:
+            def __init__(s): s.fp = None; s.chunks = [b"good.example\n", b""]
+            def getheader(s, k): return "13" if k == "Content-Length" else None
+            def read1(s, n): return s.chunks.pop(0)
+        out = io.BytesIO()
+        orig_init = data_refresh.hard_deadline.__init__
+        def fired_init(self, response, deadline):
+            orig_init(self, response, deadline); self.sock = None; self.fired = True   # as if the cut had just landed
+        with patch.object(data_refresh.hard_deadline, "__init__", fired_init):
+            data_refresh._copy_with_deadline(_Resp(), out, "http://x/list")   # must NOT raise
+        self.assertEqual(out.getvalue(), b"good.example\n")
+        class _Short(_Resp):
+            def __init__(s): super().__init__(); s.chunks = [b"good.exa", b""]
+        with patch.object(data_refresh.hard_deadline, "__init__", fired_init), self.assertRaises((TimeoutError, IOError)):
+            data_refresh._copy_with_deadline(_Short(), io.BytesIO(), "http://x/list")   # a short one is still refused
+
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
         class H(http.server.BaseHTTPRequestHandler):
