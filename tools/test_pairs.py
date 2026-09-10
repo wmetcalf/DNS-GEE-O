@@ -17,6 +17,18 @@ from tools import server_common  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def setUpModule():
+    # HERMETIC, as test_server_common: the host's own dnsgeeo.conf (HOME, /usr/local/etc, /etc) and its DNSGEEO_*/GEOLITE2_*
+    # environment must not decide a test — with the developer's ~/.config/dnsgeeo/dnsgeeo.conf this module went 4 failed / 2 errors
+    global _NO_HOST_CONFIG, _NO_HOST_ENV
+    _NO_HOST_CONFIG = patch("tools.server_common._config_paths", lambda: []); _NO_HOST_CONFIG.start()
+    _NO_HOST_ENV = patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith(("DNSGEEO_", "GEOLITE2_"))}, clear=True); _NO_HOST_ENV.start()
+
+
+def tearDownModule():
+    _NO_HOST_ENV.stop(); _NO_HOST_CONFIG.stop()
+
+
 def _mcp():
     try:
         from tools import mcp_server
@@ -194,13 +206,22 @@ class ShellTwinsTests(unittest.TestCase):
         env = dict(os.environ, DNSGEEO_API_HOST="0.0.0.0", DNSGEEO_API_PORT=str(srv.server_port), http_proxy="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
         rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
         srv.shutdown(); self.assertEqual(rc, 0)   # a black-hole proxy in the environment must not reach a loopback probe
-        try:
-            srv6 = self._serve("::1")   # an API bound to the IPv6 wildcard: a fixed 127.0.0.1 probe reported it unhealthy forever
-        except OSError as exc:
-            self.skipTest(f"no IPv6 loopback: {exc}")
-        env = dict(os.environ, DNSGEEO_API_HOST="::", DNSGEEO_API_PORT=str(srv6.server_port))
-        rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
-        srv6.shutdown(); self.assertEqual(rc, 0)
+        # the IPv6 wildcard arm, on EVERY runner: the interpreter is swapped for one that prints the URL the script built, so the
+        # probe host is asserted without an IPv6 listener (a silent skip on a runner without ::1 let a fixed-127.0.0.1 probe pass)
+        with tempfile.TemporaryDirectory() as d:
+            echo = os.path.join(d, "echo-url.py"); open(echo, "w").write("import sys, re\nprint(re.search(r\"open\\('([^']*)'\", sys.argv[-1]).group(1))\n")
+            wrapper = os.path.join(d, "py"); open(wrapper, "w").write(f"#!/bin/sh\nexec {sys.executable} {echo} \"$@\"\n"); os.chmod(wrapper, 0o755)
+            for bound, want in (("::", "http://[::1]:8080/health"), ("0.0.0.0", "http://127.0.0.1:8080/health"), ("fd00::7", "http://[fd00::7]:8080/health")):
+                url = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=dict(os.environ, DNSGEEO_API_HOST=bound, DNSGEEO_API_PORT="8080", DNSGEEO_PYTHON=wrapper), capture_output=True, text=True, timeout=30).stdout.strip()
+                self.assertEqual(url, want, bound)
+        try:   # and live, where the host has an IPv6 loopback
+            srv6 = self._serve("::1")
+        except OSError:
+            srv6 = None
+        if srv6 is not None:
+            env = dict(os.environ, DNSGEEO_API_HOST="::", DNSGEEO_API_PORT=str(srv6.server_port))
+            rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
+            srv6.shutdown(); self.assertEqual(rc, 0)
 
     def test_the_supervisor_derives_its_probe_host_from_the_bound_host(self):
         src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read().splitlines()
