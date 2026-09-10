@@ -529,13 +529,13 @@ class SupervisorTests(unittest.TestCase):
                 before = open_fds()
                 for _ in range(5):
                     self.assertFalse(data_refresh.download_url(f"https://127.0.0.1:{srv.server_port}/list", dest))
-                self.assertEqual(open_fds(), before, "a failed handshake left its socket open (data_refresh)")
+                self.assertLessEqual(open_fds(), before + 1, "a failed handshake left its socket open (data_refresh)")   # +1: the test server's own accept thread may still hold its side for a moment (1 in 25 runs); the leak is 5
                 with patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"https://127.0.0.1:{srv.server_port}/")):
                     before = open_fds()
                     for _ in range(5):
                         with self.assertRaises(Exception):
                             geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
-                    self.assertEqual(open_fds(), before, "a failed handshake left its socket open (geoip_fetch)")
+                    self.assertLessEqual(open_fds(), before + 1, "a failed handshake left its socket open (geoip_fetch)")
         finally:
             gc.enable(); gc.collect(); srv.shutdown()
 
@@ -578,6 +578,29 @@ class SupervisorTests(unittest.TestCase):
                 t0 = time.monotonic(); ok = data_refresh.download_url("http://four.invalid:9/list", dest); elapsed = time.monotonic() - t0
             self.assertFalse(ok); self.assertLess(elapsed, 6.0, f"four addresses did not share the budget: {elapsed:.1f}s")   # one attempt of budget+1, then the budget is spent; not 4 x 2 s
             self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m for m in logged), logged)
+
+    def test_an_address_family_the_host_lacks_falls_through_to_the_next(self):
+        # getaddrinfo (no AI_ADDRCONFIG) still returns the AAAA on a host with IPv6 disabled: socket(AF_INET6) raises EAFNOSUPPORT
+        # before the try and ended the loop, discarding the A record that would have connected (create_connection skips it)
+        import http.server, socket as _socket, threading
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): self.send_response(200); self.send_header("Content-Length", "3"); self.end_headers(); self.wfile.write(b"ok\n")
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        real_socket = _socket.socket
+        class NoV6(real_socket):
+            def __init__(self, family=-1, *a, **k):
+                if family == _socket.AF_INET6: raise OSError(97, "Address family not supported by protocol")
+                super().__init__(family, *a, **k)
+        two = [(_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("::1", srv.server_port, 0, 0)), (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", srv.server_port))]
+        try:
+            with tempfile.TemporaryDirectory() as d, patch.object(data_refresh.socket, "getaddrinfo", lambda *a, **k: two), patch.object(data_refresh.socket, "socket", NoV6):
+                dest = os.path.join(d, "list.txt"); logged = []
+                with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(data_refresh, "log", logged.append):
+                    ok = data_refresh.download_url("http://dual.invalid/list", dest)
+                self.assertTrue(ok, logged); self.assertEqual(open(dest).read(), "ok\n")
+        finally:
+            srv.shutdown()
 
     def test_a_late_answer_past_the_deadline_keeps_its_own_error(self):
         # the timer fires a second after the deadline: an HTTP 403 delivered in that second was relabelled 'no connection ... name resolution' with the status gone

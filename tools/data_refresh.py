@@ -130,15 +130,19 @@ def _deadline_opener(watchdog):
                     remaining = watchdog.deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("the download budget (DNSGEEO_DOWNLOAD_TOTAL_S) is spent before the connection is made")
-                    sock = socket.socket(family, kind, proto)
-                    try:
+                    sock = None
+                    try:   # the constructor INSIDE the try, as create_connection has it: an AAAA on a host without IPv6 (EAFNOSUPPORT) must fall through to the next address, not end the loop
+                        sock = socket.socket(family, kind, proto)
                         sock.settimeout(min(timeout, remaining + 1.0) if timeout is not None else remaining + 1.0)
                         if source_address:
                             sock.bind(source_address)
                         sock.connect(sockaddr)
                         sock.settimeout(timeout)   # the request's own per-recv timeout from here; the watchdog bounds the rest
                     except OSError as exc:
-                        err = exc; sock.close(); continue
+                        err = exc
+                        if sock is not None:
+                            sock.close()
+                        continue
                     watchdog.attach(sock); return sock
                 raise err if err is not None else OSError(f"no address for {host}")
             def connect(self):
