@@ -784,6 +784,25 @@ class Round36Tests(unittest.TestCase):
                     self.assertEqual(len(probes), 2)
             server_common._DB_VERDICT.clear()
 
+    def test_the_shipped_retry_window_is_five_minutes_and_one_probe_serves_a_herd(self):
+        # the constant itself was pinned by nothing: 1e9 reinstates the forever-refusal, 0.0 lets every concurrent worker fork a probe
+        import threading
+        from unittest.mock import patch
+        self.assertEqual(server_common._DB_REFUSAL_RETRY_S, 300.0)
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "city.mmdb"); open(db, "wb").write(b"x")
+            server_common._DB_VERDICT.clear(); server_common._DB_UNAVAILABLE.clear()
+            probes = []; gate = threading.Barrier(8)
+            def fake_probe(key, path): probes.append(1); return "bad"
+            def worker():
+                gate.wait()
+                try: server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")
+                except server_common.BinaryConfigError: pass
+            with patch.object(server_common, "_probe_db", fake_probe):
+                ts = [threading.Thread(target=worker) for _ in range(8)]; [t.start() for t in ts]; [t.join() for t in ts]
+            self.assertEqual(len(probes), 1)   # eight concurrent refusals, one probe, at the shipped window
+            server_common._DB_VERDICT.clear()
+
     def test_databases_are_judged_by_the_binary_itself(self):
         # every database the binary will open is probed with the BINARY (one IP-literal resolve, cached per file version):
         # a mirror of geoip2.Open / json.Unmarshal diverged a round (MMDB metadata, key case, duplicate keys, int64, a BOM,

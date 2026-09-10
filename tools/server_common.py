@@ -7,7 +7,7 @@ import sys
 import time
 import threading
 import signal
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 
 _QUOTED_URL = re.compile(r'(parse )"[^"]*://[^"]*"')   # go-redis / net/url quote the WHOLE offending URL: `parse "redis://…"` — and it is offending precisely because the userinfo holds a '/', a space or a bad escape
@@ -250,7 +250,7 @@ def check_binary_config(flagged: FrozenSet[str] = frozenset()) -> None:
 
 
 _DB_FLAG = {"city-db": "--city-db", "asn-db": "--asn-db", "lolfsaas-db": "--lolfsaas-db"}
-_DB_VERDICT: Dict[tuple, Optional[str]] = {}   # (key, path, mtime_ns, size) -> None (the binary opened it) or why it exits; one probe per file version
+_DB_VERDICT: Dict[tuple, Tuple[Optional[str], float]] = {}   # (key, path, mtime_ns, size) -> None (the binary opened it) or why it exits; one probe per file version
 _DB_UNAVAILABLE: Dict[tuple, tuple] = {}   # ident -> (monotonic, why): a probe that could not RUN, remembered for _DB_UNAVAILABLE_S so a wedged
 _DB_UNAVAILABLE_S = 10.0                   # binary costs ONE probe per window, not one per queued request (40 workers x 30 s serialised behind the lock)
 _DB_REFUSAL_RETRY_S = 300.0                # a REFUSAL is re-probed after this long: the Go runtime exits 2 on a transient fault too (memory, a pid limit), and a

@@ -329,8 +329,36 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), b"good.example\n")
         class _Short(_Resp):
             def __init__(s): super().__init__(); s.chunks = [b"good.exa", b""]
-        with patch.object(data_refresh.hard_deadline, "__init__", fired_init), self.assertRaises((TimeoutError, IOError)):
-            data_refresh._copy_with_deadline(_Short(), io.BytesIO(), "http://x/list")   # a short one is still refused
+        with patch.object(data_refresh.hard_deadline, "__init__", fired_init), self.assertRaises(TimeoutError) as cm:
+            data_refresh._copy_with_deadline(_Short(), io.BytesIO(), "http://x/list")   # a short one is refused BY THE WATCHDOG ARM (named as the budget, not as a truncation)
+        self.assertIn("cut mid-body", str(cm.exception))
+
+    def test_geoip_fetch_keeps_a_whole_archive_and_refuses_a_cut_one(self):
+        # the geoip twin of the same arm: pinned by nothing until now (reverting it left the suite green)
+        import io, tarfile, gzip
+        from tools import geoip_fetch
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            data = b"MMDB-BYTES"; ti = tarfile.TarInfo("GeoLite2-City_20260101/GeoLite2-City.mmdb"); ti.size = len(data); tar.addfile(ti, io.BytesIO(data))
+        archive = buf.getvalue()
+        class _Resp:
+            def __init__(s, body, cl): s.fp = None; s.chunks = [body, b""]; s.cl = cl
+            def getheader(s, k): return s.cl if k == "Content-Length" else None
+            def read1(s, n): return s.chunks.pop(0)
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+        orig_init = geoip_fetch.hard_deadline.__init__
+        def fired_init(self, response, deadline):
+            orig_init(self, response, deadline); self.sock = None; self.fired = True
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "GeoLite2-City.mmdb")
+            with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None: _Resp(archive, str(len(archive)))):
+                geoip_fetch.download_and_extract("GeoLite2-City", "key", dest)   # whole Content-Length archive + fired: kept
+            self.assertEqual(open(dest, "rb").read(), b"MMDB-BYTES")
+            for body, cl in ((archive[:-5], str(len(archive))), (archive, None)):   # short; close-delimited (a fragment is a fragment)
+                with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None, b=body, c=cl: _Resp(b, c)), self.assertRaises(TimeoutError) as cm:
+                    geoip_fetch.download_and_extract("GeoLite2-ASN", "key", os.path.join(d, "asn.mmdb"))
+                self.assertIn("cut mid-body", str(cm.exception))
 
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
