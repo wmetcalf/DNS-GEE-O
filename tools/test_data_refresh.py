@@ -511,6 +511,26 @@ class SupervisorTests(unittest.TestCase):
                 self.assertFalse(ok, name); self.assertLess(elapsed, 8.0, f"{name}: the budget did not end the handshake: {elapsed:.1f}s")   # 10 s socket timeout: never what ends it
                 self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "cut" in m for m in logged), (name, logged))
 
+    def test_a_failed_tls_handshake_closes_its_socket(self):
+        # do_handshake moved out of SSLSocket._create, and so did _create's close-on-failure: the connection's own close hit the
+        # detached raw socket (a no-op), and every failed handshake left a live SSLSocket behind (31 after 30 failures measured)
+        import gc, http.server, socket as _socket, ssl, threading
+        class H(http.server.BaseHTTPRequestHandler):   # a PLAINTEXT server on the port the client speaks TLS to: every handshake fails
+            def do_GET(self): self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        def live_ssl_sockets():
+            gc.collect(); return sum(1 for o in gc.get_objects() if isinstance(o, ssl.SSLSocket) and o.fileno() != -1)
+        try:
+            gc.disable(); before = live_ssl_sockets()
+            with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(data_refresh, "log", lambda m: None):
+                dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
+                for _ in range(5):
+                    self.assertFalse(data_refresh.download_url(f"https://127.0.0.1:{srv.server_port}/list", dest))
+            self.assertEqual(live_ssl_sockets(), before, "a failed handshake left its SSLSocket open")
+        finally:
+            gc.enable(); srv.shutdown()
+
     def test_a_socket_attached_after_the_cut_is_cut_at_once(self):
         # a redirect hop (or the SSLSocket replacing a cut raw one) arriving after the timer fired: never left unwatched
         import socket as _socket

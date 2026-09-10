@@ -116,7 +116,12 @@ def _deadline_opener(watchdog):
                     class Ctx:
                         def __getattr__(s, n): return getattr(real, n)
                         def wrap_socket(s, sock, **kw):
-                            ssock = real.wrap_socket(sock, do_handshake_on_connect=False, **kw); watchdog.attach(ssock); ssock.do_handshake(); return ssock
+                            ssock = real.wrap_socket(sock, do_handshake_on_connect=False, **kw); watchdog.attach(ssock)
+                            try:
+                                ssock.do_handshake()
+                            except BaseException:   # SSLSocket._create closed the socket on a failed handshake; moved out of it, the close moves too (the connection's own close hits the detached raw socket, a no-op: 31 live sockets after 30 failures measured)
+                                ssock.close(); raise
+                            return ssock
                     self._context = Ctx()
                 super().connect(); watchdog.attach(self.sock)
         return Conn
