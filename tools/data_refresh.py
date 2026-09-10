@@ -47,9 +47,10 @@ def download_timeout() -> int:
 
 
 def download_total_budget() -> int:
-    """DNSGEEO_DOWNLOAD_TOTAL_S (default 1800): wall-clock cap on ONE download's body. The socket
-    timeout only bounds each recv, so a server that trickles bytes forever never trips it. 1800 s
-    puts the floor for the 40 MB NRD list at ~23 kB/s."""
+    """DNSGEEO_DOWNLOAD_TOTAL_S (default 1800): wall-clock cap on ONE download — connect, TLS handshake,
+    response headers and body alike. The socket timeout only bounds each recv, so a server that trickles
+    bytes forever never trips it. 1800 s puts the floor for the 40 MB NRD list at a little under ~23 kB/s
+    (the headers spend part of it)."""
     raw = os.environ.get("DNSGEEO_DOWNLOAD_TOTAL_S", "").strip()
     try:
         return max(1, int(raw)) if raw else 1800
@@ -84,6 +85,8 @@ class hard_deadline:
         """The socket to cut, as soon as it exists (before the request is even sent); re-attached after a TLS wrap
         (the raw socket object is detached by the wrap and no longer owns the descriptor)."""
         self.sock = sock
+        if self.fired:   # the budget is already over (a redirect hop, or a socket that replaced a cut one): this one is cut at once, never left unwatched
+            self._cut(); return
         if self.entered and self.timer is None:
             self._arm()
 
@@ -120,7 +123,14 @@ def _deadline_opener(watchdog):
             def _attach(self, sock):
                 watchdog.attach(sock); return sock
             def connect(self):
-                super().connect(); watchdog.attach(self.sock)   # after a TLS wrap: the SSLSocket, not the detached raw one
+                if hasattr(self, "_context"):   # HTTPS: the wrap DETACHES the raw socket object (its descriptor moves to the SSLSocket), so a timer
+                    real = self._context        # firing inside the handshake shut a dead descriptor and cut nothing, then never re-armed: the
+                    class Ctx:                  # SSLSocket is attached BEFORE the handshake, which then runs under the budget like everything else
+                        def __getattr__(s, n): return getattr(real, n)
+                        def wrap_socket(s, sock, **kw):
+                            ssock = real.wrap_socket(sock, do_handshake_on_connect=False, **kw); watchdog.attach(ssock); ssock.do_handshake(); return ssock
+                    self._context = Ctx()
+                super().connect(); watchdog.attach(self.sock)
         return Conn
     class H(urllib.request.HTTPHandler):
         def http_open(self, req): return self.do_open(attaching(http.client.HTTPConnection), req)
@@ -206,7 +216,7 @@ def download_url(url, dest_path):
                 response = _deadline_opener(watchdog).open(req, timeout=download_timeout())
             except (OSError, http.client.HTTPException):   # the cut mid-headers surfaces as RemoteDisconnected / BadStatusLine / a URLError: name the budget
                 if watchdog.fired:
-                    raise TimeoutError(f"response headers of {url} still arriving after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut") from None
+                    raise TimeoutError(f"response headers of {url} still not complete after {download_total_budget()}s (DNSGEEO_DOWNLOAD_TOTAL_S); the connection was cut (connect, TLS handshake or headers)") from None
                 raise
             with response:
                 ctype = (response.headers.get("Content-Type") or "").lower()

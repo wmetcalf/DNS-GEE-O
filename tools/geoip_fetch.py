@@ -26,11 +26,28 @@ class hard_deadline:
     to end the connection from outside the read. Nothing to do when the response has no socket underneath
     (a test double). `fired` says the watchdog, not the peer, ended the read."""
 
-    def __init__(self, response, deadline):
+    def __init__(self, response, deadline):   # the twin of data_refresh.hard_deadline (this script runs standalone, as a child): keep them in step
         self.sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-        self.delay = max(0.0, deadline - time.monotonic()) + 1.0
+        self.deadline = deadline
         self.fired = False
         self.timer = None
+        self.entered = False
+
+    @property
+    def delay(self):
+        return max(0.0, self.deadline - time.monotonic()) + 1.0
+
+    def attach(self, sock):
+        """The socket to cut, as soon as it exists (armed at connect: the response headers are read inside urlopen, and a
+        peer dribbling header bytes held the child for as long as it liked); re-attached after a TLS wrap."""
+        self.sock = sock
+        if self.fired:
+            self._cut(); return
+        if self.entered and self.timer is None:
+            self._arm()
+
+    def _arm(self):
+        self.timer = threading.Timer(self.delay, self._cut); self.timer.daemon = True; self.timer.start()
 
     def _cut(self):
         self.fired = True
@@ -40,8 +57,9 @@ class hard_deadline:
             pass
 
     def __enter__(self):
-        if self.sock is not None:
-            self.timer = threading.Timer(self.delay, self._cut); self.timer.daemon = True; self.timer.start()
+        self.entered = True
+        if self.sock is not None and self.timer is None:
+            self._arm()
         return self
 
     def __exit__(self, *exc):
@@ -82,6 +100,33 @@ def declared_length(declared, url):
     return int(values[0]) if values and values[0].isdigit() else None
 
 
+def _deadline_opener(watchdog):
+    """The twin of data_refresh._deadline_opener: urllib's default opener with connections that hand their socket to the
+    watchdog the moment it exists (and the SSLSocket before the handshake): one budget for connect, headers and body."""
+    def attaching(cls):
+        class Conn(cls):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self._create_connection = lambda *ca, **ck: self._attach(socket.create_connection(*ca, **ck))
+            def _attach(self, sock):
+                watchdog.attach(sock); return sock
+            def connect(self):
+                if hasattr(self, "_context"):
+                    real = self._context
+                    class Ctx:
+                        def __getattr__(s, n): return getattr(real, n)
+                        def wrap_socket(s, sock, **kw):
+                            ssock = real.wrap_socket(sock, do_handshake_on_connect=False, **kw); watchdog.attach(ssock); ssock.do_handshake(); return ssock
+                    self._context = Ctx()
+                super().connect(); watchdog.attach(self.sock)
+        return Conn
+    class H(urllib.request.HTTPHandler):
+        def http_open(self, req): return self.do_open(attaching(http.client.HTTPConnection), req)
+    class HS(urllib.request.HTTPSHandler):
+        def https_open(self, req): return self.do_open(attaching(http.client.HTTPSConnection), req, context=self._context)
+    return urllib.request.build_opener(H, HS)
+
+
 def download_and_extract(edition_id, license_key, dest_path):
     # Build URL without license key (security: don't put secrets in URLs)
     url = (
@@ -98,15 +143,22 @@ def download_and_extract(edition_id, license_key, dest_path):
         headers = {"Authorization": f"Basic {credentials}"}
 
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=download_timeout()) as response, open(archive_path, "wb") as out_file:
+        deadline = time.monotonic() + download_total_budget()
+        watchdog = hard_deadline(None, deadline)   # armed at connect: one budget for connect, headers and body
+        with watchdog, open(archive_path, "wb") as out_file:
+            try:
+                response = _deadline_opener(watchdog).open(req, timeout=download_timeout())
+            except (OSError, http.client.HTTPException):
+                if watchdog.fired:
+                    raise TimeoutError(f"{edition_id} response headers still not complete after the DNSGEEO_DOWNLOAD_TOTAL_S budget; the connection was cut (connect, TLS handshake or headers)") from None
+                raise
             # chunked with a wall-clock cap (the socket timeout bounds each recv, not a trickle),
             # and the byte count checked against Content-Length: read1 returns b'' on a short
             # body where read() raised IncompleteRead
-            deadline = time.monotonic() + download_total_budget()
             declared = response.getheader("Content-Length")
             expected = declared_length(declared, url)
             total = 0
-            with hard_deadline(response, deadline) as watchdog:
+            with response:
                 try:
                     while True:
                         buf = response.read1(1 << 20) if hasattr(response, "read1") else response.read(1 << 20)

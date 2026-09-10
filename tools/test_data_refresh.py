@@ -1,3 +1,4 @@
+import time
 import urllib.request
 import pathlib
 import sys
@@ -238,6 +239,13 @@ class Round36PslTests(unittest.TestCase):
 
 
 
+def _geoip_opener_to(geoip_fetch, url):
+    """geoip_fetch's production opener (watchdog and all), pointed at a local URL instead of MaxMind's."""
+    import types
+    orig = geoip_fetch._deadline_opener
+    return lambda w: types.SimpleNamespace(open=lambda req, timeout=None: orig(w).open(url, timeout=timeout))
+
+
 class SupervisorTests(unittest.TestCase):
     def test_serve_all_parses_and_its_booleans_trim(self):
         import subprocess
@@ -339,7 +347,7 @@ class SupervisorTests(unittest.TestCase):
 
     def test_geoip_fetch_keeps_a_whole_archive_and_refuses_a_cut_one(self):
         # the geoip twin of the same arm: pinned by nothing until now (reverting it left the suite green)
-        import io, tarfile, gzip
+        import io, tarfile, gzip, types
         from tools import geoip_fetch
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -356,11 +364,11 @@ class SupervisorTests(unittest.TestCase):
             orig_init(self, response, deadline); self.sock = None; self.fired = True
         with tempfile.TemporaryDirectory() as d:
             dest = os.path.join(d, "GeoLite2-City.mmdb")
-            with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None: _Resp(archive, str(len(archive)))):
+            with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch, "_deadline_opener", lambda w: types.SimpleNamespace(open=lambda req, timeout=None: _Resp(archive, str(len(archive))))):
                 geoip_fetch.download_and_extract("GeoLite2-City", "key", dest)   # whole Content-Length archive + fired: kept
             self.assertEqual(open(dest, "rb").read(), b"MMDB-BYTES")
             for body, cl in ((archive[:-5], str(len(archive))), (archive, None)):   # short; close-delimited (a fragment is a fragment)
-                with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None, b=body, c=cl: _Resp(b, c)), self.assertRaises(TimeoutError) as cm:
+                with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch, "_deadline_opener", lambda w, b=body, c=cl: types.SimpleNamespace(open=lambda req, timeout=None: _Resp(b, c))), self.assertRaises(TimeoutError) as cm:
                     geoip_fetch.download_and_extract("GeoLite2-ASN", "key", os.path.join(d, "asn.mmdb"))
                 self.assertIn("cut mid-body", str(cm.exception))
 
@@ -383,11 +391,10 @@ class SupervisorTests(unittest.TestCase):
                     time.sleep(0.2)
             def log_message(self, *a): pass
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()   # threading: the stalled /cl handler must not queue the /chunked request behind its 12 s
-        real = geoip_fetch.urllib.request.urlopen
         try:
             for path in ("/cl", "/chunked"):
                 with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), \
-                     patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None, p=path: real(f"http://127.0.0.1:{srv.server_port}{p}", timeout=timeout)):
+                     patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{srv.server_port}{path}")):
                     t0 = time.monotonic()
                     with self.assertRaises(TimeoutError) as cm:
                         geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
@@ -463,6 +470,89 @@ class SupervisorTests(unittest.TestCase):
                 ls.close()
             self.assertFalse(ok); self.assertLess(elapsed, 8.0, f"the budget did not end the TLS header read: {elapsed:.1f}s")
             self.assertTrue(any("response headers" in m and "DNSGEEO_DOWNLOAD_TOTAL_S" in m for m in logged), logged)
+
+    def test_the_budget_bounds_the_tls_handshake_too(self):
+        # a TLS peer that accepts and never speaks, and one that completes the handshake only after 3 s and then dribbles
+        # headers: the SSLSocket is attached BEFORE the handshake (the wrap detaches the raw socket object, so a timer
+        # firing inside the handshake shut a dead descriptor, cut nothing, and never re-armed — 30 s / 60 s measured)
+        import shutil, ssl, socket as _socket, subprocess, threading, time
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not available to mint a test certificate")
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{d}/k.pem", "-out", f"{d}/c.pem", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+            sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); sctx.load_cert_chain(f"{d}/c.pem", f"{d}/k.pem")
+            cctx = ssl.create_default_context(cafile=f"{d}/c.pem"); orig = data_refresh._deadline_opener
+            def trusting(w):
+                o = orig(w)
+                for hd in o.handlers:
+                    if isinstance(hd, urllib.request.HTTPSHandler): hd._context = cctx
+                return o
+            for name, delay in (("silent", 60), ("slow-handshake-then-dribble", 3)):
+                ls = _socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(5)
+                def peer(ls=ls, delay=delay):
+                    while True:
+                        try: c, _ = ls.accept()
+                        except OSError: return
+                        def h(c=c):
+                            try:
+                                time.sleep(delay)   # the handshake waits on the server
+                                s = sctx.wrap_socket(c, server_side=True); s.recv(65536)
+                                for b in b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 45: s.sendall(bytes([b])); time.sleep(0.2)
+                            except OSError: pass
+                            finally: c.close()
+                        threading.Thread(target=h, daemon=True).start()
+                threading.Thread(target=peer, daemon=True).start()
+                dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+                try:
+                    with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "10"}), patch.object(data_refresh, "log", logged.append), patch.object(data_refresh, "_deadline_opener", trusting):
+                        data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"https://127.0.0.1:{ls.getsockname()[1]}/list", dest); elapsed = time.monotonic() - t0
+                finally:
+                    ls.close()
+                self.assertFalse(ok, name); self.assertLess(elapsed, 8.0, f"{name}: the budget did not end the handshake: {elapsed:.1f}s")   # 10 s socket timeout: never what ends it
+                self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "cut" in m for m in logged), (name, logged))
+
+    def test_a_socket_attached_after_the_cut_is_cut_at_once(self):
+        # a redirect hop (or the SSLSocket replacing a cut raw one) arriving after the timer fired: never left unwatched
+        import socket as _socket
+        a, b = _socket.socketpair()
+        try:
+            wd = data_refresh.hard_deadline(None, time.monotonic() + 100); wd.fired = True
+            with wd:
+                wd.attach(a)
+            a.settimeout(2); b.settimeout(2)
+            try: got = b.recv(1)
+            except OSError as exc: got = exc
+            self.assertEqual(got, b"", f"the late socket was not cut: {got!r}")
+        finally:
+            a.close(); b.close()
+
+    def test_the_geoip_budget_bounds_the_response_headers_too(self):
+        # the GeoLite2 twin of the header-dribble test (round 94 fixed data_refresh alone; the child stayed on plain urlopen)
+        import socket as _socket, threading, time
+        from tools import geoip_fetch
+        ls = _socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(5)
+        def peer():
+            while True:
+                try: c, _ = ls.accept()
+                except OSError: return
+                def h(c=c):
+                    try:
+                        c.recv(65536)
+                        for b in b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 45: c.sendall(bytes([b])); time.sleep(0.2)
+                    except OSError: pass
+                    finally: c.close()
+                threading.Thread(target=h, daemon=True).start()
+        threading.Thread(target=peer, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "30"}), \
+                 patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{ls.getsockname()[1]}/")):
+                t0 = time.monotonic()
+                with self.assertRaises(TimeoutError) as cm:
+                    geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
+                elapsed = time.monotonic() - t0
+        finally:
+            ls.close()
+        self.assertLess(elapsed, 8.0, f"the watchdog did not end the header read: {elapsed:.1f}s"); self.assertIn("response headers", str(cm.exception)); self.assertIn("DNSGEEO_DOWNLOAD_TOTAL_S", str(cm.exception))
 
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
