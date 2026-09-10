@@ -150,11 +150,13 @@ def _deadline_opener(watchdog):
         def http_open(self, req): return self.do_open(attaching(http.client.HTTPConnection), req)
     class HS(urllib.request.HTTPSHandler):
         def https_open(self, req): return self.do_open(attaching(http.client.HTTPSConnection), req, context=self._context)
-    class R(urllib.request.HTTPRedirectHandler):   # a redirect off HTTP(S) (ftp://, file://) went to a handler with no watchdog: refused
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
+    class R(urllib.request.HTTPRedirectHandler):   # a redirect off HTTP(S) (ftp://) went to a handler with no watchdog: refused; and a
+        def redirect_request(self, req, fp, code, msg, headers, newurl):   # redirect from https to http would carry on in cleartext: refused too
             scheme = urllib.parse.urlsplit(newurl).scheme.lower()
             if scheme not in ("http", "https"):
                 raise urllib.error.HTTPError(newurl, code, f"redirect to a {scheme}:// URL refused (only HTTP and HTTPS are downloaded)", headers, fp)
+            if req.type == "https" and scheme != "https":
+                raise urllib.error.HTTPError(newurl, code, "redirect from https to http refused (a download that started encrypted stays encrypted)", headers, fp)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
     return urllib.request.build_opener(H, HS, R)
 
@@ -174,7 +176,8 @@ def download_and_extract(edition_id, license_key, dest_path):
         credentials = base64.b64encode(f"{license_key}:".encode()).decode("ascii")
         headers = {"Authorization": f"Basic {credentials}"}
 
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(url)
+        req.add_unredirected_header("Authorization", headers["Authorization"])   # the licence key goes to MaxMind and never rides a redirect to another host (urllib copies Request headers onto the redirected request)
         deadline = time.monotonic() + download_total_budget()
         watchdog = hard_deadline(deadline)   # armed at connect: one budget for connect, headers and body
         with watchdog, open(archive_path, "wb") as out_file:
@@ -287,15 +290,18 @@ def main():
         log("GeoLite2 DBs are fresh; skipping download.")
         return 0
 
-    try:
-        if needs_city:
-            download_and_extract(CITY_EDITION, license_key, city_db)
-        if needs_asn:
-            download_and_extract(ASN_EDITION, license_key, asn_db)
-    except Exception as exc:
-        log(f"GeoLite2 download failed: {exc}")
+    failed = []
+    for edition, dest, wanted in ((CITY_EDITION, city_db, needs_city), (ASN_EDITION, asn_db, needs_asn)):
+        if not wanted:
+            continue
+        try:   # each edition on its own: one try around both meant a City failure skipped ASN every run, and ASN aged without bound
+            download_and_extract(edition, license_key, dest)
+        except Exception as exc:
+            log(f"GeoLite2 download failed ({edition}): {exc}")
+            failed.append(edition)
+    if failed:
+        log(f"GeoLite2 editions not refreshed: {', '.join(failed)}")
         return 1
-
     return 0
 
 

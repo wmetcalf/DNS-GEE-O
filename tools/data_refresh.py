@@ -162,11 +162,13 @@ def _deadline_opener(watchdog):
         def http_open(self, req): return self.do_open(attaching(http.client.HTTPConnection), req)
     class HS(urllib.request.HTTPSHandler):
         def https_open(self, req): return self.do_open(attaching(http.client.HTTPSConnection), req, context=self._context)
-    class R(urllib.request.HTTPRedirectHandler):   # a redirect off HTTP(S) (ftp://, file://) went to a handler with no watchdog: refused
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
+    class R(urllib.request.HTTPRedirectHandler):   # a redirect off HTTP(S) (ftp://) went to a handler with no watchdog: refused; and a
+        def redirect_request(self, req, fp, code, msg, headers, newurl):   # redirect from https to http would carry on in cleartext: refused too
             scheme = urllib.parse.urlsplit(newurl).scheme.lower()
             if scheme not in ("http", "https"):
                 raise urllib.error.HTTPError(newurl, code, f"redirect to a {scheme}:// URL refused (only HTTP and HTTPS are downloaded)", headers, fp)
+            if req.type == "https" and scheme != "https":
+                raise urllib.error.HTTPError(newurl, code, "redirect from https to http refused (a download that started encrypted stays encrypted)", headers, fp)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
     return urllib.request.build_opener(H, HS, R)
 

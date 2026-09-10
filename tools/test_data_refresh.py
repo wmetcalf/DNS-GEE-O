@@ -624,6 +624,62 @@ class SupervisorTests(unittest.TestCase):
         finally:
             srv.shutdown()
 
+    def test_a_redirect_from_https_to_http_is_refused_and_the_licence_key_never_rides_a_redirect(self):
+        # urllib copies Request headers onto a redirected request: a TLS origin answering 302 to a plaintext host received the
+        # MaxMind licence key in cleartext, and the target's bytes were untarred over the .mmdb. The downgrade is refused in both
+        # openers, and the key is an unredirected header (an https->https cross-host redirect never sees it either)
+        import http.server, shutil, ssl, socket as _socket, subprocess, threading, time
+        from tools import geoip_fetch
+        seen = {}
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): seen["auth"] = self.headers.get("Authorization"); self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+            def log_message(self, *a): pass
+        target = http.server.HTTPServer(("127.0.0.1", 0), Target); threading.Thread(target=target.serve_forever, daemon=True).start()
+        class Origin(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{target.server_port}/x"); self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *a): pass
+        origin = http.server.HTTPServer(("127.0.0.1", 0), Origin); threading.Thread(target=origin.serve_forever, daemon=True).start()
+        try:
+            # 1. plain http origin -> http target: followed, but the licence key does not ride along
+            with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{origin.server_port}/")):
+                with self.assertRaises(Exception):   # 'ok' is not a tar archive: the download itself is not the point here
+                    geoip_fetch.download_and_extract("GeoLite2-City", "SUPER-SECRET-KEY", os.path.join(d, "city.mmdb"))
+            self.assertIn("auth", seen); self.assertIsNone(seen["auth"], "the licence key rode the redirect")
+            # 2. a TLS origin -> plaintext target: refused before any request reaches the target
+            if not shutil.which("openssl"):
+                self.skipTest("openssl not available to mint a test certificate")
+            with tempfile.TemporaryDirectory() as d:
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{d}/k.pem", "-out", f"{d}/c.pem", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+                sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); sctx.load_cert_chain(f"{d}/c.pem", f"{d}/k.pem")
+                tls_origin = http.server.HTTPServer(("127.0.0.1", 0), Origin); tls_origin.socket = sctx.wrap_socket(tls_origin.socket, server_side=True); threading.Thread(target=tls_origin.serve_forever, daemon=True).start()
+                cctx = ssl.create_default_context(cafile=f"{d}/c.pem"); orig = data_refresh._deadline_opener
+                def trusting(w):
+                    o = orig(w)
+                    for hd in o.handlers:
+                        if isinstance(hd, urllib.request.HTTPSHandler): hd._context = cctx
+                    return o
+                seen.clear(); dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+                try:
+                    with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(data_refresh, "log", logged.append), patch.object(data_refresh, "_deadline_opener", trusting):
+                        ok = data_refresh.download_url(f"https://127.0.0.1:{tls_origin.server_port}/list", dest)
+                finally:
+                    tls_origin.shutdown()
+                self.assertFalse(ok); self.assertTrue(any("https to http refused" in m for m in logged), logged); self.assertNotIn("auth", seen, "the plaintext target was contacted")
+        finally:
+            target.shutdown(); origin.shutdown()
+
+    def test_a_city_failure_does_not_skip_asn(self):
+        # one try around both editions: a City failure skipped ASN every run and ASN aged without bound, unlogged
+        from tools import geoip_fetch
+        asked = []
+        def fake(edition, key, dest):
+            asked.append(edition)
+            if edition == geoip_fetch.CITY_EDITION: raise OSError("City is down")
+        with tempfile.TemporaryDirectory() as d, patch.object(geoip_fetch, "download_and_extract", fake), patch.object(geoip_fetch, "log", lambda m: None), \
+             patch.dict(os.environ, {"MAXMIND_LICENSE_KEY": "k", "GEOLITE2_CITY_DB": os.path.join(d, "c.mmdb"), "GEOLITE2_ASN_DB": os.path.join(d, "a.mmdb"), "DNSGEEO_GEOIP_FORCE_DOWNLOAD": "1"}):
+            rc = geoip_fetch.main()
+        self.assertEqual(rc, 1); self.assertEqual(asked, [geoip_fetch.CITY_EDITION, geoip_fetch.ASN_EDITION])
+
     def test_geoip_closes_the_response_on_a_conflicting_content_length(self):
         # declared_length() raised before `with response:` and left the socket open, once per refusal (the twin judged it inside)
         import gc, http.server, threading
@@ -640,7 +696,7 @@ class SupervisorTests(unittest.TestCase):
                 for _ in range(10):
                     try:
                         geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
-                    except OSError:   # caught and dropped, as the refresh loop does (assertRaises kept the traceback, and with it the response, alive)
+                    except OSError:   # caught and dropped, as the refresh loop does
                         refused += 1
                 self.assertEqual(refused, 10)
                 self.assertLessEqual(len(os.listdir("/proc/self/fd")), before + 1, "a conflicting Content-Length left the response open")
