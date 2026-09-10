@@ -390,7 +390,7 @@ fi
 # LIVENESS IS ANSWERING, NOT EXISTING. A restart policy only reacts to the process exiting,
 # and nothing restarts a container for a failing healthcheck (compose never did; nginx never
 # reads it) — so a uvicorn that still holds the socket but no longer answers would sit there
-# forever, "alive" to kill -0. This loop probes /health itself: after the grace period, three
+# forever, "alive" to kill -0. This loop probes /health/deep itself: after the grace period, three
 # consecutive failed probes (HEALTH_INTERVAL apart) end the API and exit non-zero, which IS
 # what `restart: unless-stopped` acts on. DNSGEEO_HEALTH_PROBE=0 turns the probe off.
 HEALTH_INTERVAL="$(num_or "${DNSGEEO_HEALTH_INTERVAL_S:-30}" 30 DNSGEEO_HEALTH_INTERVAL_S)"; [ "$HEALTH_INTERVAL" -ge 1 ] || HEALTH_INTERVAL=1

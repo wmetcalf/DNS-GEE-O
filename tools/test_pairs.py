@@ -256,6 +256,12 @@ class ShellTwinsTests(unittest.TestCase):
             out = subprocess.run(["sh", "-c", f'. {REPO}/tools/probe_host.sh\n{api[0]}\n{probe[0]}\necho "$PROBE_HOST"'], env={"PATH": "/usr/bin:/bin", "DNSGEEO_API_HOST": bound}, capture_output=True, text=True).stdout.strip()
             self.assertEqual(out, want, bound)
 
+    def test_the_supervisors_wedge_messages_name_the_probe_they_run(self):
+        # the supervisor probes /health/deep (which 503s on a wedge) and used to log '/health' (which answers 200 in exactly that state)
+        src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read()
+        self.assertIn("/health/deep probe failed", src); self.assertIn("not answering /health/deep", src)
+        self.assertNotRegex(src, r"probe failed[^\n]*\n[^\n]*not answering /health;"); self.assertNotIn("/health probe failed", src)
+
     def test_the_supervisors_deep_probe_bypasses_a_proxy_too(self):
         src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read()
         line = [l for l in src.splitlines() if "/health/deep" in l and "ProxyHandler({})" in l]
