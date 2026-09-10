@@ -92,18 +92,17 @@ class TarFilterTests(unittest.TestCase):
         for name, data in (("../escaped.txt", b"pwn"), ("GeoLite2-City_20260101/GeoLite2-City.mmdb", b"\x00" * 8)):
             ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
         t.close(); raw = b.getvalue()
-        class R:
-            def __init__(s): s.b = io.BytesIO(raw)
-            def read(s, n=-1): return s.b.read(n)
-            def read1(s, n=-1): return s.b.read(n)
-            def getheader(s, k): return None
-            def __enter__(s): return s
-            def __exit__(s, *a): pass
+        import http.server, threading
+        class H(http.server.BaseHTTPRequestHandler):   # served, not doubled: a patch of urlopen went dead when the opener replaced it, and the test reached MaxMind and passed on its 401
+            def do_GET(self): self.send_response(200); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
         cwd = os.getcwd(); d = tempfile.mkdtemp(); os.chdir(d)
         try:
-            with unittest.mock.patch.object(geoip_fetch.urllib.request, "urlopen", lambda *a, **k: R()):
-                with self.assertRaises(Exception):   # the escaping member is REFUSED (tarfile.OutsideDestinationError surfaces as a failed refresh)
+            with patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"http://127.0.0.1:{srv.server_port}/")):
+                with self.assertRaises(Exception) as cm:   # the escaping member is REFUSED (tarfile.OutsideDestinationError surfaces as a failed refresh)
                     geoip_fetch.download_and_extract("GeoLite2-City", "k", os.path.join(d, "out", "city.mmdb"))
+            self.assertIn("escaped.txt", str(cm.exception)); srv.shutdown()
             found = [os.path.join(r, f) for base in (d, tempfile.gettempdir()) for r, _, fs in os.walk(base) for f in fs if f == "escaped.txt"]
             self.assertEqual(found, [], found)
         finally:
@@ -240,15 +239,21 @@ class Round36PslTests(unittest.TestCase):
 
 
 
-def _geoip_opener_to(geoip_fetch, url):
-    """geoip_fetch's production opener (watchdog and all), pointed at a local URL instead of MaxMind's."""
+def _geoip_opener_to(geoip_fetch, url, cctx=None):
+    """geoip_fetch's production opener (watchdog and all), pointed at a local URL instead of MaxMind's; `cctx` trusts a test CA."""
     import types
     orig = geoip_fetch._deadline_opener
+    def opener(w):
+        o = orig(w)
+        if cctx is not None:
+            for hd in o.handlers:
+                if isinstance(hd, urllib.request.HTTPSHandler): hd._context = cctx
+        return o
     def rebased(req):   # the production Request's headers AND its unredirected ones, on the local URL (a bare URL dropped both, and a header test saw nothing either way)
         r = urllib.request.Request(url, headers=dict(getattr(req, "headers", {})))   # req.headers only: header_items() would fold the unredirected ones in and make them redirectable
         for k, v in getattr(req, "unredirected_hdrs", {}).items(): r.add_unredirected_header(k, v)
         return r
-    return lambda w: types.SimpleNamespace(open=lambda req, timeout=None: orig(w).open(rebased(req) if hasattr(req, "get_full_url") else url, timeout=timeout))
+    return lambda w: types.SimpleNamespace(open=lambda req, timeout=None: opener(w).open(rebased(req) if hasattr(req, "get_full_url") else url, timeout=timeout))
 
 
 class SupervisorTests(unittest.TestCase):
@@ -669,6 +674,15 @@ class SupervisorTests(unittest.TestCase):
                 finally:
                     tls_origin.shutdown()
                 self.assertFalse(ok); self.assertTrue(any("https to http refused" in m for m in logged), logged); self.assertNotIn("auth", seen, "the plaintext target was contacted")
+                # 3. the GeoLite2 twin's guard, on its own opener (the data_refresh arm above pins nothing in geoip_fetch)
+                seen.clear(); tls_origin2 = http.server.HTTPServer(("127.0.0.1", 0), Origin); tls_origin2.socket = sctx.wrap_socket(tls_origin2.socket, server_side=True); threading.Thread(target=tls_origin2.serve_forever, daemon=True).start()
+                try:
+                    with patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "5", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(geoip_fetch, "_deadline_opener", _geoip_opener_to(geoip_fetch, f"https://127.0.0.1:{tls_origin2.server_port}/", cctx)):
+                        with self.assertRaises(Exception) as cm:
+                            geoip_fetch.download_and_extract("GeoLite2-City", "SUPER-SECRET-KEY", os.path.join(d, "city.mmdb"))
+                finally:
+                    tls_origin2.shutdown()
+                self.assertIn("https to http refused", str(cm.exception)); self.assertNotIn("auth", seen, "the plaintext target was contacted by the GeoLite2 downloader")
         finally:
             target.shutdown(); origin.shutdown()
 
@@ -765,6 +779,28 @@ class SupervisorTests(unittest.TestCase):
         finally:
             ls.close()
         self.assertLess(elapsed, 8.0, f"the watchdog did not end the header read: {elapsed:.1f}s"); self.assertIn("response headers", str(cm.exception)); self.assertIn("DNSGEEO_DOWNLOAD_TOTAL_S", str(cm.exception))
+
+    def test_the_health_routes_are_async(self):
+        # /health/deep is the container's sole restart trigger (serve_all.sh): a sync `def` runs on the same anyio worker pool as
+        # /resolve, and 40 in-flight resolves starved it into a crash loop (rounds 31/42). No test pinned the `async` since
+        import inspect
+        from tools import api_server
+        self.assertTrue(inspect.iscoroutinefunction(api_server.health_deep)); self.assertTrue(inspect.iscoroutinefunction(api_server.health))
+
+    def test_an_html_page_declared_as_html_is_refused_even_behind_a_bom(self):
+        # the Content-Type arm of the HTML guard: a text/html 503 page starting with a UTF-8 BOM defeats the '<' sniff
+        import http.server, threading
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"\xef\xbb\xbf<html><body>503</body></html>"; self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n"); logged = []
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": ""}), patch.object(data_refresh, "log", logged.append):
+                ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest)
+            self.assertFalse(ok, logged); self.assertEqual(open(dest).read(), "good.example\n"); self.assertTrue(any("HTML page" in m for m in logged), logged)
+        srv.shutdown()
 
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading
