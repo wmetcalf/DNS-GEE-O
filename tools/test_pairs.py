@@ -95,8 +95,19 @@ class McpHalfTests(unittest.TestCase):
         self.assertIn("server misconfigured", str(cm.exception)); self.assertNotIn("dns=", str(cm.exception))
 
     def test_the_mcp_app_is_served_stateless_behind_the_body_cap(self):
-        src = open(os.path.join(REPO, "tools", "mcp_server.py"), encoding="utf-8").read()
-        self.assertIn("BodyCap(app.http_app(stateless_http=True), MAX_BODY_BYTES)", src)   # the one line that mounts it: a session bound to one replica cannot be balanced, and the cap is the same as /resolve's
+        # the SERVED object, not the text: run the module's own __main__ with uvicorn.run and FastMCP.http_app instrumented
+        probe = (
+            "import runpy, sys, uvicorn, fastmcp\n"
+            "seen = {}\n"
+            "orig = fastmcp.FastMCP.http_app\n"
+            "def http_app(self, *a, **k):\n    seen['stateless_http'] = k.get('stateless_http'); return orig(self, *a, **k)\n"
+            "fastmcp.FastMCP.http_app = http_app\n"
+            "def run(app, **k):\n    print('served', type(app).__name__, app.cap if hasattr(app, 'cap') else None, seen.get('stateless_http'))\n"
+            "uvicorn.run = run\n"
+            "sys.argv = ['mcp_server', '--host', '127.0.0.1', '--port', '19999']\n"
+            "runpy.run_path(sys.argv[0] if False else %r, run_name='__main__')\n" % os.path.join(REPO, "tools", "mcp_server.py"))
+        out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=REPO, timeout=120).stdout
+        self.assertIn(f"served BodyCap {server_common.MAX_BODY_BYTES} True", out, out[-300:])   # a BodyCap with the REST cap, over an http_app built stateless
 
 
 class BothSurfacesTests(unittest.TestCase):
@@ -139,19 +150,24 @@ class BothSurfacesTests(unittest.TestCase):
         n = 1000; each = server_common.MAX_DOMAINS_BYTES // n   # names alone fit exactly; with one separator per name they do not
         names = [("a" * (each - 4)) + ".com" for _ in range(n)]
         self.assertLessEqual(sum(len(x) for x in names), server_common.MAX_DOMAINS_BYTES)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as cm:
             server_common.check_batch(names)
+        self.assertIn("bytes", str(cm.exception))   # the BYTE bound, not the count bound (1000 names are well under MAX_DOMAINS)
 
     def test_a_refreshed_database_file_is_reprobed(self):
+        # identity is (path, mtime, size), EACH half alone: geoip_fetch extracts with the archive's own mtimes (a MaxMind build
+        # timestamp), so a replacement of the same size may carry a new mtime only, and a same-mtime rewrite a new size only
         with tempfile.TemporaryDirectory() as d:
-            db = os.path.join(d, "city.mmdb"); open(db, "wb").write(b"old")
+            db = os.path.join(d, "city.mmdb"); open(db, "wb").write(b"old"); os.utime(db, (100, 100))
             server_common._DB_VERDICT.clear(); probes = []
             with patch.object(server_common, "_probe_db", lambda key, path: probes.append(1) and None):
                 server_common._check_db("city-db", db, "GEOLITE2_CITY_DB"); server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")
                 self.assertEqual(len(probes), 1)
-                os.utime(db, (1, 1)); open(db, "wb").write(b"new-content")   # the refresh replaced it: another size and mtime
-                server_common._check_db("city-db", db, "GEOLITE2_CITY_DB")
-                self.assertEqual(len(probes), 2)   # identity is (path, mtime, size): a stale verdict never outlives the file
+                open(db, "wb").write(b"new-content"); os.utime(db, (100, 100))   # size changed, mtime restored: re-probed
+                server_common._check_db("city-db", db, "GEOLITE2_CITY_DB"); self.assertEqual(len(probes), 2)
+                os.utime(db, (200, 200))   # mtime changed, size the same: re-probed
+                server_common._check_db("city-db", db, "GEOLITE2_CITY_DB"); self.assertEqual(len(probes), 3)
+                server_common._check_db("city-db", db, "GEOLITE2_CITY_DB"); self.assertEqual(len(probes), 3)   # unchanged: cached
             server_common._DB_VERDICT.clear()
 
 
@@ -159,12 +175,15 @@ class ShellTwinsTests(unittest.TestCase):
     """probe_host and the proxy bypass, in the shell both supervisor and healthcheck share."""
 
     @staticmethod
-    def _serve():
+    def _serve(host="127.0.0.1"):
+        import socket
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
             def log_message(self, *a): pass
-        srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start(); return srv
+        class S6(http.server.HTTPServer):
+            address_family = socket.AF_INET6
+        srv = (S6 if ":" in host else http.server.HTTPServer)((host, 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start(); return srv
 
     def test_probe_host_maps_the_wildcards_and_brackets_ipv6(self):
         out = subprocess.run(["sh", "-c", f'. {REPO}/tools/probe_host.sh; probe_host 0.0.0.0; probe_host ""; probe_host ::; probe_host "[::]"; probe_host fd00::1; probe_host 10.1.2.3'], capture_output=True, text=True).stdout.split()
@@ -175,6 +194,21 @@ class ShellTwinsTests(unittest.TestCase):
         env = dict(os.environ, DNSGEEO_API_HOST="0.0.0.0", DNSGEEO_API_PORT=str(srv.server_port), http_proxy="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
         rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
         srv.shutdown(); self.assertEqual(rc, 0)   # a black-hole proxy in the environment must not reach a loopback probe
+        try:
+            srv6 = self._serve("::1")   # an API bound to the IPv6 wildcard: a fixed 127.0.0.1 probe reported it unhealthy forever
+        except OSError as exc:
+            self.skipTest(f"no IPv6 loopback: {exc}")
+        env = dict(os.environ, DNSGEEO_API_HOST="::", DNSGEEO_API_PORT=str(srv6.server_port))
+        rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
+        srv6.shutdown(); self.assertEqual(rc, 0)
+
+    def test_the_supervisor_derives_its_probe_host_from_the_bound_host(self):
+        src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read().splitlines()
+        api = [l for l in src if l.startswith("API_HOST=")]; probe = [l for l in src if l.startswith("PROBE_HOST=")]
+        self.assertEqual((len(api), len(probe)), (1, 1))
+        for bound, want in (("::", "[::1]"), ("0.0.0.0", "127.0.0.1"), ("10.1.2.3", "10.1.2.3")):
+            out = subprocess.run(["sh", "-c", f'. {REPO}/tools/probe_host.sh\n{api[0]}\n{probe[0]}\necho "$PROBE_HOST"'], env={"PATH": "/usr/bin:/bin", "DNSGEEO_API_HOST": bound}, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, want, bound)
 
     def test_the_supervisors_deep_probe_bypasses_a_proxy_too(self):
         src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read()
@@ -196,6 +230,10 @@ class ShellTwinsTests(unittest.TestCase):
                 self.assertEqual(out, "python", script)   # a `python` on PATH wins
                 out = subprocess.run(["sh", "-c", line[0] + '\necho "$PY"'], env={"PATH": "/usr/bin:/bin", "DNSGEEO_PYTHON": "/opt/x/bin/python3"}, capture_output=True, text=True).stdout.strip()
                 self.assertEqual(out, "/opt/x/bin/python3", script)   # DNSGEEO_PYTHON overrides
+            with tempfile.TemporaryDirectory() as d:   # a python3-only host (the image, most distros): the fallback, not exit 127
+                os.symlink(sys.executable, os.path.join(d, "python3"))
+                out = subprocess.run(["/bin/sh", "-c", line[0] + '\necho "$PY"'], env={"PATH": d}, capture_output=True, text=True).stdout.strip()
+                self.assertEqual(out, "python3", script)
 
 
 class ComposeTests(unittest.TestCase):
@@ -220,6 +258,8 @@ class ComposeTests(unittest.TestCase):
             self.assertEqual(svc["environment"].get("DNSGEEO_STOP_GRACE_S"), s_env.get("DNSGEEO_STOP_GRACE_S"), name)
             self.assertIn("dnsgeeo-data:/app/data", svc["volumes"], name)
             self.assertEqual(svc.get("stop_grace_period"), single["services"]["dnsgeeo"].get("stop_grace_period"), name)
+            self.assertEqual(svc.get("healthcheck", {}).get("test"), ["CMD", "sh", "/app/tools/healthcheck.sh"], name)   # docker's healthcheck is the shared probe, in both stacks
+        self.assertEqual(single["services"]["dnsgeeo"]["healthcheck"]["test"], ["CMD", "sh", "/app/tools/healthcheck.sh"])
 
 
 if __name__ == "__main__":
