@@ -214,14 +214,21 @@ class ShellTwinsTests(unittest.TestCase):
             for bound, want in (("::", "http://[::1]:8080/health"), ("0.0.0.0", "http://127.0.0.1:8080/health"), ("fd00::7", "http://[fd00::7]:8080/health")):
                 url = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=dict(os.environ, DNSGEEO_API_HOST=bound, DNSGEEO_API_PORT="8080", DNSGEEO_PYTHON=wrapper), capture_output=True, text=True, timeout=30).stdout.strip()
                 self.assertEqual(url, want, bound)
-        try:   # and live, where the host has an IPv6 loopback
+
+    def test_healthcheck_reaches_a_live_ipv6_listener(self):
+        """The live twin of the URL arm above: sh healthcheck.sh exits 0 against a real ::1 listener. A runner WITHOUT an IPv6
+        loopback skips visibly (a skip is in the run record); any other bind failure (EADDRINUSE, EACCES) is an error, not a
+        silent drop of the only end-to-end IPv6 check."""
+        import errno
+        try:
             srv6 = self._serve("::1")
-        except OSError:
-            srv6 = None
-        if srv6 is not None:
-            env = dict(os.environ, DNSGEEO_API_HOST="::", DNSGEEO_API_PORT=str(srv6.server_port))
-            rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
-            srv6.shutdown(); self.assertEqual(rc, 0)
+        except OSError as exc:
+            if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                self.skipTest(f"no IPv6 loopback: {exc}")
+            raise
+        env = dict(os.environ, DNSGEEO_API_HOST="::", DNSGEEO_API_PORT=str(srv6.server_port))
+        rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
+        srv6.shutdown(); self.assertEqual(rc, 0)
 
     def test_the_supervisor_derives_its_probe_host_from_the_bound_host(self):
         src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read().splitlines()
