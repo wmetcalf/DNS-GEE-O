@@ -286,9 +286,12 @@ class SupervisorTests(unittest.TestCase):
         srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
         with tempfile.TemporaryDirectory() as d:
             dest = os.path.join(d, "list.txt"); open(dest, "w").write("good.example\n")
-            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}):
+            logged = []
+            with patch.dict(os.environ, {"DNSGEEO_SKIP_DATA_REFRESH": "", "DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), patch.object(data_refresh, "log", logged.append):
                 data_refresh.FAILURES.clear(); t0 = time.monotonic(); ok = data_refresh.download_url(f"http://127.0.0.1:{srv.server_port}/list", dest); elapsed = time.monotonic() - t0
             self.assertFalse(ok); self.assertLess(elapsed, 4.0, f"the budget did not end the read: {elapsed:.1f}s")   # 1 s budget + the 1 s floor, not the peer's 12 s
+            # the cut surfaces inside http.client as IncompleteRead: the operator reads the budget's name and the remedy, not the peer
+            self.assertTrue(any("DNSGEEO_DOWNLOAD_TOTAL_S" in m and "cut" in m for m in logged), logged)
             self.assertEqual(open(dest).read(), "good.example\n")
         srv.shutdown()
 
@@ -359,6 +362,39 @@ class SupervisorTests(unittest.TestCase):
                 with patch.object(geoip_fetch.hard_deadline, "__init__", fired_init), patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None, b=body, c=cl: _Resp(b, c)), self.assertRaises(TimeoutError) as cm:
                     geoip_fetch.download_and_extract("GeoLite2-ASN", "key", os.path.join(d, "asn.mmdb"))
                 self.assertIn("cut mid-body", str(cm.exception))
+
+    def test_the_geoip_watchdog_timer_ends_a_trickle_and_names_the_budget(self):
+        # the TIMER itself, live (the test above sets `fired` by hand and sock=None, so it reaches neither the timer nor the
+        # except arm): a Content-Length archive whose peer STALLS inside read1 (a trickle is caught by the loop's own deadline
+        # check; a stall is not) ends within budget+1 s, and a chunked one whose chunk-size line never ends surfaces the cut
+        # as IncompleteRead — both renamed to the budget, never the peer
+        import http.server, threading, time
+        from tools import geoip_fetch
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                if self.path == "/cl": self.send_header("Content-Length", "1000"); self.end_headers(); self.wfile.write(b"x" * 10); self.wfile.flush(); time.sleep(12); return
+                self.send_header("Transfer-Encoding", "chunked"); self.end_headers(); self.wfile.write(b"5\r\nhello\r\n")
+                self.wfile.flush()
+                for _ in range(60):
+                    try: self.wfile.write(b"1"); self.wfile.flush()
+                    except OSError: return
+                    time.sleep(0.2)
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()   # threading: the stalled /cl handler must not queue the /chunked request behind its 12 s
+        real = geoip_fetch.urllib.request.urlopen
+        try:
+            for path in ("/cl", "/chunked"):
+                with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DNSGEEO_DOWNLOAD_TOTAL_S": "1", "DNSGEEO_DOWNLOAD_TIMEOUT_S": "5"}), \
+                     patch.object(geoip_fetch.urllib.request, "urlopen", lambda req, timeout=None, p=path: real(f"http://127.0.0.1:{srv.server_port}{p}", timeout=timeout)):
+                    t0 = time.monotonic()
+                    with self.assertRaises(TimeoutError) as cm:
+                        geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
+                    elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 4.0, f"{path}: the watchdog did not end the read: {elapsed:.1f}s")
+                self.assertIn("DNSGEEO_DOWNLOAD_TOTAL_S", str(cm.exception)); self.assertIn("the connection was cut", str(cm.exception), path)
+        finally:
+            srv.shutdown()
 
     def test_an_empty_download_is_a_failure(self):
         import http.server, threading

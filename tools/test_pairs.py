@@ -193,8 +193,10 @@ class ShellTwinsTests(unittest.TestCase):
             def do_GET(self):
                 self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
             def log_message(self, *a): pass
+        if ":" in host and not getattr(socket, "has_ipv6", False):   # a python built without IPv6: the OSError the live arm skips on, not an AttributeError on AF_INET6
+            import errno; raise OSError(errno.EAFNOSUPPORT, "this python was built without IPv6")
         class S6(http.server.HTTPServer):
-            address_family = socket.AF_INET6
+            address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         srv = (S6 if ":" in host else http.server.HTTPServer)((host, 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start(); return srv
 
     def test_probe_host_maps_the_wildcards_and_brackets_ipv6(self):
@@ -204,8 +206,8 @@ class ShellTwinsTests(unittest.TestCase):
     def test_healthcheck_bypasses_a_proxy_and_probes_where_the_api_bound(self):
         srv = self._serve()
         env = dict(os.environ, DNSGEEO_API_HOST="0.0.0.0", DNSGEEO_API_PORT=str(srv.server_port), http_proxy="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
-        rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
-        srv.shutdown(); self.assertEqual(rc, 0)   # a black-hole proxy in the environment must not reach a loopback probe
+        p = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30)
+        srv.shutdown(); self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))   # a black-hole proxy in the environment must not reach a loopback probe
         # the IPv6 wildcard arm, on EVERY runner: the interpreter is swapped for one that prints the URL the script built, so the
         # probe host is asserted without an IPv6 listener (a silent skip on a runner without ::1 let a fixed-127.0.0.1 probe pass)
         with tempfile.TemporaryDirectory() as d:
@@ -227,8 +229,24 @@ class ShellTwinsTests(unittest.TestCase):
                 self.skipTest(f"no IPv6 loopback: {exc}")
             raise
         env = dict(os.environ, DNSGEEO_API_HOST="::", DNSGEEO_API_PORT=str(srv6.server_port))
-        rc = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30).returncode
-        srv6.shutdown(); self.assertEqual(rc, 0)
+        p = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=env, capture_output=True, timeout=30)
+        srv6.shutdown(); self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))   # the record names the cause (a probe that could not reach ::1 though python bound it)
+
+    def test_healthcheck_defaults_are_the_supervisors_defaults(self):
+        """Neither compose nor the Dockerfile sets DNSGEEO_API_HOST/PORT, so the two scripts' own defaults ARE the deployed
+        values; every other test overrides both. Drifting either default (10.9.9.9, 9090) left the suite green and the
+        container unhealthy forever."""
+        clean = {k: v for k, v in os.environ.items() if k not in ("DNSGEEO_API_HOST", "DNSGEEO_API_PORT")}
+        src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read().splitlines()
+        api = [l for l in src if l.startswith("API_HOST=")]; port = [l for l in src if l.startswith("API_PORT=")]
+        self.assertEqual((len(api), len(port)), (1, 1))
+        bound = subprocess.run(["sh", "-c", f'{api[0]}\n{port[0]}\necho "$API_HOST:$API_PORT"'], env=clean, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(bound, "0.0.0.0:8080")   # the port both composes publish ("8080:8080")
+        with tempfile.TemporaryDirectory() as d:
+            echo = os.path.join(d, "echo-url.py"); open(echo, "w").write("import sys, re\nprint(re.search(r\"open\\('([^']*)'\", sys.argv[-1]).group(1))\n")
+            wrapper = os.path.join(d, "py"); open(wrapper, "w").write(f"#!/bin/sh\nexec {sys.executable} {echo} \"$@\"\n"); os.chmod(wrapper, 0o755)
+            url = subprocess.run(["sh", os.path.join(REPO, "tools", "healthcheck.sh")], env=dict(clean, DNSGEEO_PYTHON=wrapper), capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(url, "http://127.0.0.1:8080/health")   # the wildcard's probe host, the supervisor's port
 
     def test_the_supervisor_derives_its_probe_host_from_the_bound_host(self):
         src = open(os.path.join(REPO, "tools", "serve_all.sh"), encoding="utf-8").read().splitlines()

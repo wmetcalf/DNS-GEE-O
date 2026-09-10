@@ -103,7 +103,9 @@ class Round35WhoisTests(unittest.TestCase):
             url, _ = whois_rdap.rdap_lookup(name, 5)
         self.assertEqual(url, "https://rdap.org/domain/xn--mgba3gch31f060k.com")
         self.assertEqual(whois_rdap._alabel("col·legi.cat"), "xn--collegi-xma.cat")
-        self.assertEqual(whois_rdap._alabel("Bücher.Example"), "xn--bcher-kva.example")   # UTS 46 case mapping: plain IDNA 2008 refused the capital
+        self.assertEqual(whois_rdap._alabel("Bücher.Example"), "xn--bcher-kva.example")   # case-mapped either way: the wire fallback remaps too, so this line pins the RESULT, not uts46=True
+        self.assertEqual(whois_rdap._alabel("ｄuckdns.org"), "duckdns.org")   # what uts46=True buys and nothing else does: width/compat mapping (fullwidth ｄ → d); uts46=False refuses U+FF44 outright
+        self.assertEqual(whois_rdap._alabel("ﬁ.example"), "fi.example")
         self.assertEqual(whois_rdap._alabel("example.com"), "example.com")
         self.assertEqual(whois_rdap._alabel("a_b.bücher.example"), "a_b.xn--bcher-kva.example")   # per label: IDNA is not asked about an ASCII label it would refuse
         self.assertEqual(whois_rdap.canonical_hostname("A_B.XN--BCHER-KVA.example"), "a_b.bücher.example")
