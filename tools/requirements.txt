@@ -1,5 +1,8 @@
 fastapi==0.115.6
 fastmcp==2.14.1
+mcp==1.27.0
+pydantic==2.13.3
+pydantic-settings==2.14.0
 python-whois==0.9.5
 publicsuffixlist>=1.0.2
 redis==5.2.1
