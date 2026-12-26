@@ -454,7 +454,8 @@ if [ -n "$STOPPING" ]; then
   # together; raise both, never one, when running the image elsewhere.
   STOP_GRACE="$(num_or "${DNSGEEO_STOP_GRACE_S:-4}" 4 DNSGEEO_STOP_GRACE_S)"
   i=0
-  while [ "$i" -lt "$STOP_GRACE" ] && kill -0 "$API_PID" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+  # One grace for both servers: an MCP call in flight is a request like any other.
+  while [ "$i" -lt "$STOP_GRACE" ] && { kill -0 "$API_PID" 2>/dev/null || { [ -n "$MCP_PID" ] && kill -0 "$MCP_PID" 2>/dev/null; }; }; do sleep 1; i=$((i + 1)); done
   if kill -0 "$API_PID" 2>/dev/null; then
     echo "stop: API still draining after ${STOP_GRACE}s; ending it" >&2
     # uvicorn FIRST (its connections drop, which nginx retries on another upstream; a binary

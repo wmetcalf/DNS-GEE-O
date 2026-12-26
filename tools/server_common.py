@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import subprocess
@@ -15,6 +16,9 @@ _CRED = re.compile(r"://.*@")   # user:password@ anywhere else: greedy to the LA
 
 
 _QUOTED = re.compile(r'"[^"]*"')
+
+
+_log = logging.getLogger("dnsgeeo")
 
 
 def _redact(text: str) -> str:
@@ -589,6 +593,26 @@ def flagged_keys(args: List[str]) -> FrozenSet[str]:
     return frozenset(a[2:].split("=", 1)[0] for a in args[1:] if a.startswith("--"))
 
 
+#: What the binary puts in front of its WHOIS helper's own failure (internal/dnsgeeo/whois_tool.go,
+#: dnsgeo.go): the helper's whole stderr, a path or a parse error. Any other `whois_error` is the
+#: helper's word about one name, for the caller.
+_HELPER_FAILURES = ("whois tool ", "invalid tool path", "invalid python path")
+
+
+def _hide_helper_failure(results):
+    """It can name the server's files and quote its settings, and it arrives inside a SUCCESSFUL
+    reply: logged here, and the caller reads that the lookup failed."""
+    seen = set()
+    for row in results if isinstance(results, list) else ():
+        text = row.get("whois_error") if isinstance(row, dict) else None
+        if isinstance(text, str) and text.startswith(_HELPER_FAILURES):
+            if text not in seen:
+                seen.add(text)
+                _log.error("%s", _redact(text))
+            row["whois_error"] = "whois lookup failed; see the server log"
+    return results
+
+
 def run_dnsgeeo(
     domains: List[str],
     dns: Optional[str] = None,
@@ -628,9 +652,10 @@ def run_dnsgeeo(
         raise RuntimeError(f"dnsgeeo failed: {_redact(stderr.strip() or str(exc))}") from exc
 
     try:
-        return json.loads(output.decode("utf-8"))
+        results = json.loads(output.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise RuntimeError("dnsgeeo returned invalid JSON") from exc
+    return _hide_helper_failure(results)
 
 
 def psl_args(

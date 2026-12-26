@@ -1,7 +1,9 @@
+import functools
 import logging
 import os
 from typing import Any, Dict, List, Optional
 
+import anyio.to_thread
 from fastmcp import FastMCP
 
 try:
@@ -75,7 +77,17 @@ def _failed(exc: Exception) -> str:
 app = FastMCP("DNS-GEE-O MCP")   # stateless_http is passed to run() below: the constructor form is deprecated in fastmcp 2.14
 
 
-@app.tool()
+def _tool(fn):
+    """Register `fn`, which waits for the binary, to run on a worker thread: fastmcp runs a plain
+    function on the event loop, where one resolve held up every other client of this port."""
+    @functools.wraps(fn)
+    async def on_a_thread(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+    app.tool()(on_a_thread)
+    return fn
+
+
+@_tool
 def dnsgeeo_resolve(
     domains: List[str],
     dns: Optional[str] = None,
@@ -167,7 +179,7 @@ def dnsgeeo_resolve(
     return {"results": results}
 
 
-@app.tool()
+@_tool
 def dnsgeeo_psl_private_list() -> Dict[str, Any]:
     """
     Get the list of all private Public Suffix List (PSL) entries.

@@ -657,7 +657,16 @@ def _iso(value):
 
 
 def whois_lookup(domain):
-    res = whois.whois(_alabel(domain))   # python-whois encodes with the IDNA 2003 codec itself: hand it the A-label so the joiners survive
+    alabel = _alabel(domain)
+    if alabel == domain:
+        res = whois.whois(domain)
+    else:
+        # Asked about the A-label, read as the U-label. whois.whois() can do neither: it encodes with
+        # the IDNA 2003 codec, which drops the joiners, and it cuts an A-label down to its public
+        # suffix (its list has U-labels only: xn--fsqu00a.xn--55qx5d.cn became xn--55qx5d.cn) and
+        # finds the parsers for .рф and .中国 by U-label.
+        text = whois.NICClient().whois_lookup(None, alabel.encode("ascii"), 0)
+        res = whois.WhoisEntry.load(domain, text)
     created = normalize_datetime(res.creation_date)
     registrant_org = getattr(res, "org", None)
     registrant_address_parts = []
@@ -813,7 +822,12 @@ def main():
         except ImportError as exc:
             print("error: redis module not installed", file=sys.stderr)
             return 2
-        redis_client = redis.Redis.from_url(redis_url)
+        try:
+            redis_client = redis.Redis.from_url(redis_url)
+        except ValueError:   # its text quotes the part it could not read, which may be the password
+            print("error: DNSGEEO_WHOIS_REDIS_URL is not a valid redis URL (a password's special characters "
+                  "must be percent-encoded)", file=sys.stderr)
+            return 2
 
     cache = {} if args.no_cache else load_cache(cache_path)
     cache_dirty = False

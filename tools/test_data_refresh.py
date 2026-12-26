@@ -702,7 +702,7 @@ class SupervisorTests(unittest.TestCase):
 
     def test_geoip_closes_the_response_on_a_conflicting_content_length(self):
         # declared_length() raised before `with response:` and left the socket open, once per refusal (the twin judged it inside)
-        import gc, http.server, threading
+        import gc, http.client, http.server, threading
         from tools import geoip_fetch
         class H(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"   # the peer KEEPS the connection open (a server that closes it lets the refused response die with it; a live one is what leaks)
@@ -716,7 +716,7 @@ class SupervisorTests(unittest.TestCase):
                 for _ in range(10):
                     try:
                         geoip_fetch.download_and_extract("GeoLite2-City", "key", os.path.join(d, "city.mmdb"))
-                    except OSError:   # caught and dropped, as the refresh loop does
+                    except (OSError, http.client.HTTPException):   # caught and dropped, as the refresh loop does; a Python with gh-163335 refuses the headers itself
                         refused += 1
                 self.assertEqual(refused, 10)
                 self.assertLessEqual(len(os.listdir("/proc/self/fd")), before + 1, "a conflicting Content-Length left the response open")

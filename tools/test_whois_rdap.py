@@ -86,14 +86,12 @@ class Round35WhoisTests(unittest.TestCase):
 
     def test_lookups_ask_about_the_idna2008_alabel(self):
         # the stdlib codec (python-whois's own) maps ZWNJ away: نامه‌ای.com became xn--mgba3gch31f.com, the registrar of ANOTHER name
-        import types
         name = "نامه\u200cای.com"
         self.assertEqual(name.encode("idna"), b"xn--mgba3gch31f.com")   # the trap, as the stdlib has it
         asked = []
-        fake = types.SimpleNamespace(creation_date=None, expiration_date=None, updated_date=None, registrar="R", name_servers=None, emails=None, org=None, address=None, city=None, state=None, country=None, zipcode=None, dnssec=None, status=None, registrant_postal_code=None)
-        with patch.object(whois_rdap.whois, "whois", lambda domain: asked.append(domain) or fake):
+        with patch.object(whois_rdap.whois.NICClient, "whois_lookup", lambda self, options, query, flags=0, **k: asked.append(query) or "Registrar: R\n"):   # what goes on the wire
             whois_rdap.whois_lookup(name)
-        self.assertEqual(asked, ["xn--mgba3gch31f060k.com"])
+        self.assertEqual(asked, [b"xn--mgba3gch31f060k.com"])
         seen = {}
         class _Resp:
             def __enter__(self): return self
