@@ -28,3 +28,21 @@ print(json.dumps([{"domain": "example.com", "cache_hit": True, "whois_fetched_at
 		t.Fatalf("unexpected answer: %+v", info)
 	}
 }
+
+// The helper must end before its caller kills it, so it is told the exact time it has.
+func TestRunWhoisToolPassesTheExactTimeout(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "stub.py")
+	script := `import json, sys
+print(json.dumps([{"domain": "example.com", "registrar": sys.argv[sys.argv.index("--timeout") + 1]}]))`
+	if err := os.WriteFile(tool, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for timeout, want := range map[time.Duration]string{
+		500 * time.Millisecond: "0.500", 3500 * time.Millisecond: "3.500", 20 * time.Second: "20.000", 0: "8.000",
+	} {
+		got, err := RunWhoisTool(context.Background(), "python3", tool, []string{"example.com"}, timeout, 1)
+		if err != nil || got["example.com"] == nil || got["example.com"].Registrar != want {
+			t.Fatalf("%v: got %+v, %v", timeout, got["example.com"], err)
+		}
+	}
+}
