@@ -21,6 +21,7 @@ class ResolveRequest(BaseModel):
     asn_db: Optional[str] = None
     whois: Optional[bool] = None
     whois_timeout_ms: Optional[int] = None
+    whois_refresh: Optional[bool] = None
     doh: Optional[bool] = None
     signals: Optional[bool] = None
 
@@ -47,6 +48,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
             asn_db=req.asn_db,
             whois=req.whois,
             whois_timeout_ms=req.whois_timeout_ms,
+            whois_refresh=req.whois_refresh,
             doh=req.doh,
             signals=req.signals,
         )

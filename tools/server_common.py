@@ -50,6 +50,7 @@ def run_dnsgeeo(
     whois_cache_path: Optional[str] = None,
     whois_cache_ttl_hours: Optional[int] = None,
     whois_redis_url: Optional[str] = None,
+    whois_refresh: Optional[bool] = None,
     doh: Optional[bool] = None,
     signals: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
@@ -103,6 +104,8 @@ def run_dnsgeeo(
         args += ["--whois=false"]
 
     env = os.environ.copy()
+    # Read by whois_rdap.py. Set either way: only a caller who asks forces a lookup.
+    env["DNSGEEO_WHOIS_REFRESH"] = "1" if whois_refresh is True else "0"
     if whois_cache_path:
         env["DNSGEEO_WHOIS_CACHE_PATH"] = whois_cache_path
     if whois_cache_ttl_hours is not None:

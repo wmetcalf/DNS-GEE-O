@@ -46,6 +46,8 @@ type WhoisToolInfo struct {
 	WhoisError                 string      `json:"whois_error,omitempty"`
 	RDAPError                  string      `json:"rdap_error,omitempty"`
 	CacheHit                   bool        `json:"cache_hit,omitempty"`
+	WhoisFetchedAt             string      `json:"whois_fetched_at,omitempty"`
+	WhoisRefreshError          string      `json:"whois_refresh_error,omitempty"`
 }
 
 type RDAPEvent struct {
