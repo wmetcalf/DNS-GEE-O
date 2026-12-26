@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from unittest.mock import patch
 
@@ -110,7 +111,39 @@ class WhoisHelperErrors(unittest.TestCase):
         self.assertEqual(b["whois_error"], "invalid hostname")     # about the caller's own name
 
 
+class RefreshLog(unittest.TestCase):
+    def test_a_bad_redis_url_is_not_quoted_in_the_log(self):
+        from tools import data_refresh
+        logged = []
+        with tempfile.TemporaryDirectory() as d, patch.object(data_refresh, "log", logged.append), \
+                patch.object(data_refresh, "needs_refresh", lambda *a, **k: False), \
+                patch.object(data_refresh, "FAILURES", []) as failures:
+            data_refresh.refresh_signals("redis://:FAKEpw/x@h/0", "10k", d, 24)
+        self.assertEqual(failures, ["redis-connect"])
+        self.assertIn("redis URL", logged[-1])
+        self.assertNotIn("FAKEpw", " ".join(logged))
+
+
 class McpServer(unittest.TestCase):
+    def test_a_get_is_refused_and_does_not_stay_open(self):
+        # stateless: nothing is ever sent on that stream, and an open one held a stop for its whole grace
+        with tempfile.TemporaryDirectory() as d:
+            port = _free_port()
+            p = subprocess.Popen([sys.executable, os.path.join(REPO, "tools", "mcp_server.py"), "--host", "127.0.0.1",
+                                  "--port", str(port)], cwd=REPO, env=dict(os.environ, HOME=d),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                _wait_for(port)
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", headers={"Accept": "text/event-stream"})
+                with self.assertRaises(urllib.error.HTTPError) as refused:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual((refused.exception.code, refused.exception.headers["Allow"]), (405, "POST"))
+                refused.exception.close()
+                self.assertIn("dnsgeeo_resolve", _mcp(port, "tools/list", {}))
+            finally:
+                p.kill()
+                p.wait()
+
     def test_one_slow_call_does_not_hold_up_the_others(self):
         with tempfile.TemporaryDirectory() as d:
             port = _free_port()

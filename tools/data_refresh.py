@@ -415,7 +415,10 @@ def refresh_signals(redis_url, tranco_tier, data_dir, refresh_hours, lolfsaas_pa
         return
 
     try:
-        r = redispy.from_url(redis_url)
+        try:
+            r = redispy.from_url(redis_url)
+        except ValueError:   # its text quotes the part it could not read, which may be the password
+            raise ValueError("not a valid redis URL (a password's special characters must be percent-encoded)") from None
         r.ping()
     except Exception as exc:
         log(f"Redis connection failed: {exc}")

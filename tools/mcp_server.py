@@ -205,6 +205,22 @@ def dnsgeeo_psl_private_list() -> Dict[str, Any]:
     return {"results": entries}
 
 
+class PostOnly:
+    """405 for anything but a POST, as the MCP transport allows. A GET opened a stream this stateless
+    server never sends anything on, and uvicorn waits for it: one idle client held every stop for
+    the whole of DNSGEEO_STOP_GRACE_S."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] == "POST":
+            return await self.inner(scope, receive, send)
+        await send({"type": "http.response.start", "status": 405,
+                    "headers": [(b"allow", b"POST"), (b"content-length", b"0")]})
+        await send({"type": "http.response.body", "body": b""})
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -218,4 +234,4 @@ if __name__ == "__main__":
     # The same body cap as the REST port: FastMCP buffers and json-parses the whole JSON-RPC body before
     # any tool guard runs, and the stock compose publishes this port with nothing in front of it
     import uvicorn
-    uvicorn.run(BodyCap(app.http_app(stateless_http=True), MAX_BODY_BYTES), host=args.host, port=args.port)
+    uvicorn.run(BodyCap(PostOnly(app.http_app(stateless_http=True)), MAX_BODY_BYTES), host=args.host, port=args.port)
