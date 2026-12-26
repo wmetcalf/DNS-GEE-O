@@ -139,7 +139,7 @@ seed_db() {
   [ -n "$2" ] || return 0
   [ -f "$GEOIP_SEED_DIR/$1" ] || return 0
   new="$(sha256sum < "$GEOIP_SEED_DIR/$1" | cut -d' ' -f1)"
-  manifest="$DATA_DIR/.seed-manifest"; mkdir -p "$DATA_DIR" 2>/dev/null; touch "$manifest" 2>/dev/null || manifest=""
+  manifest="$DATA_DIR/.seed-manifest"; mkdir -p "$DATA_DIR" 2>/dev/null || true; touch "$manifest" 2>/dev/null || manifest=""   # || true: under set -e a data directory that cannot be made ended the whole startup work, unsaid
   n="$(basename "$2")"
   recorded=""; [ -n "$manifest" ] && recorded="$(awk -v n="$n" 'substr($0, index($0, " ") + 1) == n { h = $1 } END { print h }' "$manifest")"
   if [ -f "$2" ]; then
@@ -151,7 +151,7 @@ seed_db() {
       return 0   # the volume's own copy (refreshed, or seeded before the record existed), and the seed is not newer
     fi
   fi
-  mkdir -p "$(dirname "$2")"
+  mkdir -p "$(dirname "$2")" 2>/dev/null || true   # mktemp below says so
   # a unique temp (mktemp, O_EXCL), never a fixed or a PID-derived name: replicas share
   # /app/data and each container's PID namespace hands the same PIDs out
   tmp="$(mktemp --suffix=.tmp "$2.XXXXXX")" || { echo "warning: could not create a temp file next to $2" >&2; return 0; }
@@ -471,13 +471,20 @@ if [ -n "$STOPPING" ]; then
   i=0
   # One grace for both servers: an MCP call in flight is a request like any other.
   while [ "$i" -lt "$STOP_GRACE" ] && { kill -0 "$API_PID" 2>/dev/null || { [ -n "$MCP_PID" ] && kill -0 "$MCP_PID" 2>/dev/null; }; }; do sleep 1; i=$((i + 1)); done
-  if kill -0 "$API_PID" 2>/dev/null; then
-    echo "stop: API still draining after ${STOP_GRACE}s; ending it" >&2
-    # uvicorn FIRST (its connections drop, which nginx retries on another upstream; a binary
-    # killed under a live request would be answered as a 500 that nginx does not retry), then
-    # whatever the tree still holds
-    kids="$(descendants "$API_PID")"   # collected FIRST: once uvicorn is gone its children are reparented to init and no walk finds them
-    kill -9 "$API_PID" 2>/dev/null || true; sleep 1
+  # uvicorn FIRST (its connections drop, which nginx retries on another upstream; a binary
+  # killed under a live request would be answered as a 500, or a failed tool call, that nobody
+  # retries), then whatever the tree still holds
+  kids=""
+  for p in "$API_PID" "$MCP_PID"; do
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+      [ "$p" = "$API_PID" ] && n=API || n=MCP
+      echo "stop: $n still draining after ${STOP_GRACE}s; ending it" >&2
+      kids="$kids $(descendants "$p")"   # collected FIRST: once uvicorn is gone its children are reparented to init and no walk finds them
+      kill -9 "$p" 2>/dev/null || true
+    fi
+  done
+  if [ -n "$kids" ]; then
+    sleep 1
     for k in $kids; do kill "$k" 2>/dev/null || true; KILLED="$KILLED $k"; done   # they join the bounded wait below (a bare kill was never waited on: teardown SIGKILLed a binary mid-cleanup)
   fi
 fi

@@ -111,6 +111,25 @@ class WhoisHelperErrors(unittest.TestCase):
         self.assertEqual(b["whois_error"], "invalid hostname")     # about the caller's own name
 
 
+class Redaction(unittest.TestCase):
+    def test_a_password_with_a_double_quote_is_redacted_whole(self):
+        # Go prints the URL with %q: the quote inside it arrives escaped, and the pattern stopped there
+        from tools import server_common
+        out = server_common._redact(r'signals: invalid redis URL: parse "redis://user:a\"FAKEpw@redis.internal:6379/0": net/url: invalid userinfo')
+        self.assertNotIn("FAKEpw", out)
+        self.assertNotIn("redis.internal", out)
+        self.assertIn("invalid userinfo", out)
+
+
+class OuterDots(unittest.TestCase):
+    def test_only_one_trailing_dot_is_forgiven(self):
+        names = [".example.com", "example.com..", "example.com."]
+        r = subprocess.run([sys.executable, os.path.join(REPO, "tools", "whois_rdap.py"), "--list", ",".join(names),
+                            "--no-whois", "--no-rdap", "--no-cache"], capture_output=True, text=True, timeout=30)
+        got = {row["domain"]: row.get("whois_error") for row in json.loads(r.stdout)}
+        self.assertEqual(got, {".example.com": "invalid hostname", "example.com..": "invalid hostname", "example.com.": None})
+
+
 class RefreshLog(unittest.TestCase):
     def test_a_bad_redis_url_is_not_quoted_in_the_log(self):
         from tools import data_refresh
@@ -158,6 +177,37 @@ class StaleTempSweep(unittest.TestCase):
                 p.wait(30)
             left = {n for n in ours + others + ["psl.zzzzzzzz.tmp"] if os.path.exists(os.path.join(data, n))}
             self.assertEqual(left, set(others) | {"psl.zzzzzzzz.tmp"})     # a fresh one may be in flight
+
+
+class SeedWithoutADataDirectory(unittest.TestCase):
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_the_databases_are_still_seeded(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("seed", "ok", "ro"):
+                os.mkdir(os.path.join(d, name))
+            for name in ("City", "ASN"):
+                open(os.path.join(d, "seed", f"GeoLite2-{name}.mmdb"), "w").close()
+            os.chmod(os.path.join(d, "ro"), 0o555)
+            api = _free_port()
+            env = dict(os.environ, HOME=d, DNSGEEO_PYTHON=sys.executable, DNSGEEO_BIN=_stub(d, 0),
+                       DNSGEEO_SKIP_DATA_REFRESH="1", DNSGEEO_DATA_REFRESH_HOURS="0", DNSGEEO_HEALTH_PROBE="0",
+                       DNSGEEO_LOLFSAAS_DB=d + "/ro/sub/l.json", DNSGEEO_PSL_PATH=d + "/ok/psl", DNSGEEO_MCP="0",
+                       DNSGEEO_REFRESH_LOCK=d + "/ok/lock", DNSGEEO_IMAGE_DATA_DIR=d + "/none",
+                       DNSGEEO_CITY_DB=d + "/ro/geo/City.mmdb", DNSGEEO_ASN_DB=d + "/ok/ASN.mmdb",
+                       DNSGEEO_GEOIP_SEED_DIR=d + "/seed", DNSGEEO_API_HOST="127.0.0.1", DNSGEEO_API_PORT=str(api))
+            with open(os.path.join(d, "log"), "w+") as log:
+                p = subprocess.Popen(["sh", os.path.join(REPO, "tools", "serve_all.sh")], env=env, stdout=log, stderr=log)
+                try:
+                    _wait_for(api)
+                finally:
+                    p.terminate()
+                    p.wait(30)
+                    os.chmod(os.path.join(d, "ro"), 0o755)
+                log.seek(0)
+                said = log.read()
+            self.assertTrue(os.path.exists(d + "/ok/ASN.mmdb"))     # one database with nowhere to go does not cost the other
+            self.assertIn("ro/geo/City.mmdb", said.split("could not", 1)[-1])
+            self.assertIn("offline (DNSGEEO_SKIP_DATA_REFRESH)", said)       # and the startup refresh ran
 
 
 class McpServer(unittest.TestCase):
@@ -239,3 +289,39 @@ class McpServer(unittest.TestCase):
             self.assertNotIn("isError\":true", answer[0])
             self.assertEqual(code, 0)
             self.assertLess(took, 12)        # when it is done, not when the grace is over
+
+    def test_an_mcp_call_that_outlives_the_grace_is_dropped_not_answered_as_failed(self):
+        # as for the API: a dropped connection is retried, a made-up tool failure is believed
+        with tempfile.TemporaryDirectory() as d:
+            api, mcp = _free_port(), _free_port()
+            env = dict(os.environ, HOME=d, DNSGEEO_PYTHON=sys.executable, DNSGEEO_BIN=_stub(d, 20),
+                       DNSGEEO_SKIP_DATA_REFRESH="1", DNSGEEO_DATA_REFRESH_HOURS="0", DNSGEEO_HEALTH_PROBE="0",
+                       DNSGEEO_LOLFSAAS_DB=d + "/data/l.json", DNSGEEO_PSL_PATH=d + "/data/psl",
+                       DNSGEEO_IMAGE_DATA_DIR=d + "/none", DNSGEEO_GEOIP_SEED_DIR=d + "/none",
+                       DNSGEEO_API_HOST="127.0.0.1", DNSGEEO_MCP_HOST="127.0.0.1", DNSGEEO_API_PORT=str(api),
+                       DNSGEEO_MCP_PORT=str(mcp), DNSGEEO_STOP_GRACE_S="2")
+            p = subprocess.Popen(["sh", os.path.join(REPO, "tools", "serve_all.sh")], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            answer = []
+
+            def call():
+                try:
+                    answer.append(_mcp(mcp, "tools/call", RESOLVE))
+                except Exception as exc:  # noqa: BLE001 — the dropped connection
+                    answer.append(repr(exc))
+            try:
+                _wait_for(api)
+                _wait_for(mcp)
+                t = threading.Thread(target=call)
+                t.start()
+                _started(d)
+                p.send_signal(signal.SIGTERM)
+                self.assertEqual(p.wait(12), 0)
+                t.join(5)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            self.assertNotIn("isError", answer[0])
+            with self.assertRaises(OSError):       # and nothing keeps the port
+                socket.create_connection(("127.0.0.1", mcp), 1).close()

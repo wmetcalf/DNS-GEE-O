@@ -837,11 +837,12 @@ def main():
     invalid = set()
     canonical = {}   # caller's spelling -> the one form classified, cached and looked up (the answer keeps the spelling)
     for domain in inputs:
-        if not valid_hostname(domain.strip().strip(".")):
+        name = domain.strip().removesuffix(".")   # the root's dot, once: any other outer dot is an empty label
+        if not valid_hostname(name):
             invalid.add(domain)   # answered by name below; never looked up, never a cache key
             domain_to_root[domain] = ""
             continue
-        canonical[domain] = canonical_hostname(domain.strip().strip("."))
+        canonical[domain] = canonical_hostname(name)
         root = root_domain(canonical[domain])
         domain_to_root[domain] = root
         if root and root not in roots:

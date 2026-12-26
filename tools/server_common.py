@@ -11,11 +11,12 @@ import signal
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 
-_QUOTED_URL = re.compile(r'(parse )"[^"]*://[^"]*"')   # go-redis / net/url quote the WHOLE offending URL: `parse "redis://…"` — and it is offending precisely because the userinfo holds a '/', a space or a bad escape
+_STR = r'(?:[^"\\]|\\.)*'   # inside a Go %q string: a quote in the password arrives as \", and does not end it
+_QUOTED_URL = re.compile(rf'(parse )"{_STR}://{_STR}"')   # go-redis / net/url quote the WHOLE offending URL: `parse "redis://…"` — and it is offending precisely because the userinfo holds a '/', a space or a bad escape
 _CRED = re.compile(r"://.*@")   # user:password@ anywhere else: greedy to the LAST @ on the line (a raw password may contain '/', '@' or spaces); over-redaction is the safe side
 
 
-_QUOTED = re.compile(r'"[^"]*"')
+_QUOTED = re.compile(rf'"{_STR}"')
 
 
 _log = logging.getLogger("dnsgeeo")
