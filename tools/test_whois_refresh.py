@@ -67,6 +67,7 @@ class RefreshTests(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.cache = os.path.join(d.name, "cache.json")
         self.calls = []
+        self.redis_options = []
         self.registrar = "New Registrar"
         self.fail = None
 
@@ -94,7 +95,7 @@ class RefreshTests(unittest.TestCase):
         if redis is not None:
             base["DNSGEEO_WHOIS_REDIS_URL"] = "redis://stub"
         base.update(env)
-        fake = type("m", (), {"Redis": type("R", (), {"from_url": staticmethod(lambda url: redis)})})
+        fake = type("m", (), {"Redis": type("R", (), {"from_url": staticmethod(lambda url, **kw: self.redis_options.append(kw) or redis)})})
         with patch.dict(os.environ, base, clear=True), patch.dict(sys.modules, {"redis": fake}), \
                 patch.object(whois_rdap, "rdap_lookup", self.rdap), \
                 patch.object(whois_rdap, "whois_lookup", self.whois), \
@@ -166,6 +167,13 @@ class RefreshTests(unittest.TestCase):
             self.assertSaved(got, "no answer in time")
             time.sleep(0.8)
         self.assertEqual(self.calls, [], "too late to ask a registry")
+
+    def test_only_a_refresh_gives_up_early_on_a_stalled_redis(self):
+        for refresh, timeout, want in ((False, "20", None), (True, "20", 2.0), (True, "1", 0.25)):
+            self.save("example.com")
+            self.run_tool("example.com", refresh=refresh, timeout=timeout, redis=FakeRedis())
+            got = self.redis_options.pop()
+            self.assertEqual((got.get("socket_timeout"), got.get("socket_connect_timeout")), (want, want))
 
     def test_no_time_left_asks_nobody_and_uses_no_limit(self):
         self.save("example.com")

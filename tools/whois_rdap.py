@@ -618,7 +618,10 @@ def main():
         except ImportError as exc:
             print("error: redis module not installed", file=sys.stderr)
             return 2
-        redis_client = redis.Redis.from_url(redis_url)
+        # A stalled Redis must not use up the time a refresh has to give the saved answer in.
+        wait = max(0.1, min(2.0, args.timeout / 4)) if refresh else None
+        redis_client = redis.Redis.from_url(
+            redis_url, **({"socket_timeout": wait, "socket_connect_timeout": wait} if refresh else {}))
 
     cache = {} if args.no_cache else load_cache(cache_path)
     cache_dirty = False
