@@ -230,10 +230,25 @@ with_refresh_lock() {  # $1 max wait seconds, then the command
 # temporaries a SIGKILLed writer left behind (a timeout, an abrupt stop) are random-named and
 # on the persistent volume now; nothing else would ever reclaim them. EVERY writer — the python
 # downloads and the shell copies above — names its temp <file>.<random>.tmp so one sweep covers all
-# (recursive: 13 of the 15 downloads land under $DATA_DIR/sublime, the two largest among them)
+# (13 of the 15 downloads land under $DATA_DIR/sublime, the two largest among them)
+# ONLY those: the directory is wherever DNSGEEO_LOLFSAAS_DB lies and may hold other programs' files,
+# so a temp is ours by the FILE it was made for (6 random characters from mktemp, 8 from python).
 # It runs UNDER the refresh lock (below, with the image sync) so it can never race a sibling
 # replica's writer on the shared volume.
-sweep_stale_temps() { find "$DATA_DIR" -name '*.tmp' -mmin +60 -type f -delete 2>/dev/null || true; }
+swept_files() {  # every file written through a temp outside $DATA_DIR/sublime, one per line
+  printf '%s\n' "${DNSGEEO_LOLFSAAS_DB:-$DATA_DIR/lolfsaas.json}" "${DNSGEEO_PSL_PATH:-$DATA_DIR/public_suffix_list.dat}" \
+    "${DNSGEEO_CITY_DB:-$DATA_DIR/GeoLite2-City.mmdb}" "${DNSGEEO_ASN_DB:-$DATA_DIR/GeoLite2-ASN.mmdb}" \
+    "${DNSGEEO_WHOIS_CACHE_PATH:-$DATA_DIR/dnsgeeo-whois-cache.json}" "$DATA_DIR/.image-manifest" "$DATA_DIR/.seed-manifest"
+  for f in "$IMAGE_DATA"/*; do if [ -f "$f" ]; then printf '%s\n' "$DATA_DIR/$(basename "$f")"; fi; done
+}
+# shellcheck disable=SC2016  # a program for `sh -c`: $1 the list above, $2 the data directory
+SWEEP='printf "%s\n" "$1" | while IFS= read -r f; do
+  n="$(basename "$f")"
+  find "$(dirname "$f")/" -maxdepth 1 -type f -mmin +60 \( -name "$n.??????.tmp" -o -name "$n.????????.tmp" \) -delete 2>/dev/null
+done
+find "$2/sublime/" -maxdepth 1 -type f -mmin +60 \( -name "*.txt.????????.tmp" -o -name "*.csv.????????.tmp" \) -delete 2>/dev/null
+'
+sweep_stale_temps() { sh -c "$SWEEP" sweep "$(swept_files)" "$DATA_DIR" || true; }
 
 # ONE replica at a time on the shared /app/data (flock on the volume) for EVERY refresh, the
 # startup one and the daily one alike: the others wait, then find fresh data present and skip,
@@ -249,7 +264,7 @@ locked_refresh() {  # the stale-temp sweep and data_refresh.py under ONE acquisi
   if command -v flock >/dev/null 2>&1 && ! flock -n "$REFRESH_LOCK" true 2>/dev/null; then
     echo "waiting for the refresh lock (another replica is refreshing the shared volume; up to ${LOCK_WAIT}s)…" >&2
   fi
-  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c 'find "$1" -name "*.tmp" -mmin +60 -type f -delete 2>/dev/null; t="$2"; py="$3"; shift 3; exec "$py" "$t/data_refresh.py" "$@"' sweep-then-refresh "$DATA_DIR" "$TOOLS" "$PY" "$@" || {
+  with_refresh_lock "$LOCK_WAIT" env -u DNSGEEO_GEOIP_FORCE_DOWNLOAD sh -c "$SWEEP"'t="$3"; py="$4"; shift 4; exec "$py" "$t/data_refresh.py" "$@"' sweep-then-refresh "$(swept_files)" "$DATA_DIR" "$TOOLS" "$PY" "$@" || {
     rc=$?
     if [ "$rc" -eq "$LOCK_TIMEOUT_RC" ]; then echo "warning: another replica held the refresh lock for ${LOCK_WAIT}s; serving with the data the volume has" >&2
     else echo "warning: data refresh exited with status $rc (see the lines above)" >&2; fi

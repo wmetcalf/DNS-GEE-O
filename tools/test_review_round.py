@@ -124,6 +124,42 @@ class RefreshLog(unittest.TestCase):
         self.assertNotIn("FAKEpw", " ".join(logged))
 
 
+class StaleTempSweep(unittest.TestCase):
+    def test_only_our_own_stale_temporaries_are_deleted(self):
+        # the data directory is wherever DNSGEEO_LOLFSAAS_DB lies: it may hold other programs' files
+        with tempfile.TemporaryDirectory() as d:
+            data = os.path.join(d, "shared")
+            ours = ["l.json.a1b2c3d4.tmp", "psl.a1b2c3d4.tmp", ".image-manifest.Ab12Cd.tmp", ".seed-manifest.Ab12Cd.tmp",
+                    "hand.txt.Ab12Cd.tmp", "geo/City.mmdb.a1b2c3d4.tmp", "geo/ASN.mmdb.Ab12Cd.tmp",
+                    "sublime/nrd-last-30-days.txt.a1b2c3d4.tmp", "sublime/tranco_top_10k.csv.a1b2c3d4.tmp"]
+            others = ["draft.tmp", "report.backup.tmp", "other/db.a1b2c3d4.tmp", "sublime/session.tmp", "l.json.tmp"]
+            for name in ours + others + ["psl.zzzzzzzz.tmp"]:
+                path = os.path.join(data, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+                if "zzz" not in name:
+                    os.utime(path, (time.time() - 7200,) * 2)
+            image = os.path.join(d, "image")
+            os.mkdir(image)
+            open(os.path.join(image, "hand.txt"), "w").close()
+            api, mcp = _free_port(), _free_port()
+            env = dict(os.environ, HOME=d, DNSGEEO_PYTHON=sys.executable, DNSGEEO_BIN=_stub(d, 0),
+                       DNSGEEO_SKIP_DATA_REFRESH="1", DNSGEEO_DATA_REFRESH_HOURS="0", DNSGEEO_HEALTH_PROBE="0",
+                       DNSGEEO_LOLFSAAS_DB=data + "/l.json", DNSGEEO_PSL_PATH=data + "/psl",
+                       DNSGEEO_CITY_DB=data + "/geo/City.mmdb", DNSGEEO_ASN_DB=data + "/geo/ASN.mmdb",
+                       DNSGEEO_IMAGE_DATA_DIR=image, DNSGEEO_GEOIP_SEED_DIR=d + "/none", DNSGEEO_API_HOST="127.0.0.1",
+                       DNSGEEO_MCP_HOST="127.0.0.1", DNSGEEO_API_PORT=str(api), DNSGEEO_MCP_PORT=str(mcp))
+            p = subprocess.Popen(["sh", os.path.join(REPO, "tools", "serve_all.sh")], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                _wait_for(api)
+            finally:
+                p.terminate()
+                p.wait(30)
+            left = {n for n in ours + others + ["psl.zzzzzzzz.tmp"] if os.path.exists(os.path.join(data, n))}
+            self.assertEqual(left, set(others) | {"psl.zzzzzzzz.tmp"})     # a fresh one may be in flight
+
+
 class McpServer(unittest.TestCase):
     def test_a_get_is_refused_and_does_not_stay_open(self):
         # stateless: nothing is ever sent on that stream, and an open one held a stop for its whole grace
