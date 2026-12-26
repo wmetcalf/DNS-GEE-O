@@ -271,11 +271,21 @@ func RunWhoisPSLPrivateList(ctx context.Context, pythonPath, toolPath string, ti
 	return parsed, nil
 }
 
+// hostToken trims the root's dot, once. A name that still ends in a dot has an empty label and
+// is kept as it came, for the lookups to refuse.
+func hostToken(raw string) string {
+	host := strings.TrimSpace(strings.TrimSuffix(raw, "."))
+	if strings.HasSuffix(host, ".") {
+		return strings.TrimSpace(raw)
+	}
+	return host
+}
+
 func uniqueDomains(inputs []string) []string {
 	seen := make(map[string]struct{}, len(inputs))
 	var out []string
 	for _, raw := range inputs {
-		host := strings.TrimSpace(strings.TrimSuffix(raw, "."))
+		host := hostToken(raw)
 		if host == "" {
 			continue
 		}
