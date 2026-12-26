@@ -30,7 +30,7 @@ class FakeRedis:
 
     def _up(self):
         if self.down:
-            raise ConnectionError("redis is down")
+            raise ConnectionError("Error -2 connecting to internal-redis.invalid:6379")
 
     def get(self, k):
         self._up()
@@ -61,7 +61,7 @@ class FakeRedis:
         self.data.pop(k, None)
 
 
-class RefreshTests(unittest.TestCase):
+class Harness(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -105,6 +105,12 @@ class RefreshTests(unittest.TestCase):
         got = json.loads(out.getvalue())
         return got[0] if len(got) == 1 else got
 
+    def assertSaved(self, got, reason):
+        self.assertEqual((got["registrar"], got["cache_hit"], got["whois_fetched_at"]), ("Old Registrar", True, SAVED_AT))
+        self.assertIn(reason, got["whois_refresh_error"])
+
+
+class RefreshTests(Harness):
     def test_default_uses_the_saved_answer_and_dates_it(self):
         self.save("example.com")
         got = self.run_tool("example.com", refresh=False)
@@ -121,16 +127,12 @@ class RefreshTests(unittest.TestCase):
         later = self.run_tool("example.com", refresh=False)
         self.assertEqual((later["registrar"], later["whois_fetched_at"]), ("New Registrar", got["whois_fetched_at"]))
 
-    def assertSaved(self, got, reason):
-        self.assertEqual((got["registrar"], got["cache_hit"], got["whois_fetched_at"]), ("Old Registrar", True, SAVED_AT))
-        self.assertIn(reason, got["whois_refresh_error"])
-
     def test_a_failed_refresh_gives_the_saved_answer(self):
-        for error in (ValueError("refused"), TimeoutError("refused")):
+        for error, reason in ((ValueError("refused"), "refused"), (TimeoutError("slow"), "the lookup failed")):
             with self.subTest(error=error):
                 self.save("example.com")
                 self.fail = error
-                self.assertSaved(self.run_tool("example.com", DNSGEEO_WHOIS_REFRESH_INTERVAL_S="0"), "refused")
+                self.assertSaved(self.run_tool("example.com", DNSGEEO_WHOIS_REFRESH_INTERVAL_S="0"), reason)
                 self.assertEqual(self.run_tool("example.com", refresh=False)["whois_fetched_at"], SAVED_AT)
 
     def test_an_answer_without_the_registration_is_a_failed_refresh(self):
@@ -214,6 +216,40 @@ class RefreshTests(unittest.TestCase):
         got = self.run_tool("example.com", redis=FakeRedis(down=True))
         self.assertSaved(got, "limit")
         self.assertEqual(self.calls, [])
+
+
+class NothingInternalTests(Harness):
+    """`whois_refresh_error` and `whois_error` reach anyone who can call the API, and so does
+    the helper's stderr when it fails."""
+
+    def check(self, want, **kw):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = self.run_tool("example.com", **kw)
+        self.assertEqual(got.get("whois_refresh_error") or got["whois_error"], want)
+        for private in ("internal", "6379", os.path.dirname(self.cache), "secret"):
+            self.assertNotIn(private, json.dumps(got) + err.getvalue())
+
+    def test_redis_down(self):
+        self.save("example.com")
+        self.check("refresh limit could not be checked", redis=FakeRedis(down=True))
+
+    def test_unwritable_limit_file(self):
+        self.save("example.com")
+        os.mkdir(self.cache + ".refreshes")
+        self.check("refresh limit could not be checked")
+
+    def test_a_setting_that_is_not_a_number(self):
+        self.save("example.com")
+        self.check("refresh limit could not be checked", DNSGEEO_WHOIS_REFRESH_INTERVAL_S="secret")
+
+    def test_an_unexpected_error_in_the_lookup(self):
+        self.fail = OSError(2, "No such file", "/srv/secret/file")
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                self.save(*(["example.com"] if saved else []))
+                with patch.object(self, "whois", lambda d: ({}, None)):
+                    self.check("the lookup failed")
 
 
 class OptionTests(unittest.TestCase):

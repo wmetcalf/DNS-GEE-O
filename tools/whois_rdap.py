@@ -540,13 +540,14 @@ def refresh_refused(root, redis_client, cache_path):
 
     Two limits, shared by every process on the same Redis (or cache file): one forced lookup
     per domain per DNSGEEO_WHOIS_REFRESH_INTERVAL_S, and DNSGEEO_WHOIS_REFRESH_PER_MINUTE
-    over all domains. A limit that cannot be checked refuses."""
-    interval = int(os.getenv("DNSGEEO_WHOIS_REFRESH_INTERVAL_S") or 60)
-    per_minute = int(os.getenv("DNSGEEO_WHOIS_REFRESH_PER_MINUTE") or 10)
-    too_soon = f"refresh limit: one forced lookup of a domain every {interval} s"
-    too_many = f"refresh limit: {per_minute} forced lookups a minute"
-    now = time.time()
+    over all domains. A limit that cannot be checked refuses. The reason goes to the caller,
+    so it never names the server's own hosts or paths."""
     try:
+        interval = int(os.getenv("DNSGEEO_WHOIS_REFRESH_INTERVAL_S") or 60)
+        per_minute = int(os.getenv("DNSGEEO_WHOIS_REFRESH_PER_MINUTE") or 10)
+        too_soon = f"refresh limit: one forced lookup of a domain every {interval} s"
+        too_many = f"refresh limit: {per_minute} forced lookups a minute"
+        now = time.time()
         if redis_client is not None:
             mark = f"dnsgeeo:whois:refresh:{root}"
             if interval > 0 and not redis_client.set(mark, "1", nx=True, ex=interval):
@@ -572,8 +573,8 @@ def refresh_refused(root, redis_client, cache_path):
             handle.truncate()
             json.dump(recent + [(root, now)], handle)
         return ""
-    except Exception as exc:
-        return f"refresh limit could not be checked: {exc}"
+    except Exception:
+        return "refresh limit could not be checked"
 
 
 def main():
@@ -679,8 +680,10 @@ def main():
                         done.append((root, {"whois_error": no}, False, None))
                     elif time.monotonic() < deadline:
                         done.append(_query_root(root, saved))
-                except Exception as exc:
-                    done.append((root, {"domain": root, "whois_error": str(exc) or type(exc).__name__}, False, None))
+                except Exception:
+                    # Not a registry's own answer (`_query_root` reports those): its text may
+                    # name this server's hosts or paths, and this goes to the caller.
+                    done.append((root, {"domain": root, "whois_error": "the lookup failed"}, False, None))
 
             thread = threading.Thread(target=ask, daemon=True)
             thread.start()
