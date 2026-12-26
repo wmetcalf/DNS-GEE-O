@@ -85,6 +85,24 @@ class InternationalNames(unittest.TestCase):
             self.assertEqual((created.year, info["registrant_org"]), (2010, "ACME LLC"), name)
 
 
+    def test_what_python_whois_itself_sends(self):
+        # its own code down to the socket: the server it picks and the bytes on the wire
+        for name, server, sent in (("bücher.de", "whois.denic.de", b"-T dn,ace -C UTF-8 xn--bcher-kva.de\r\n"),
+                                   ("пример.рф", "whois.registry.tcinet.ru", b"xn--e1afmkfd.xn--p1ai\r\n")):
+            wire = []
+
+            class Peer:
+                reply = [RF.encode(), b""]
+                settimeout = close = lambda self, *a: None
+                connect = lambda self, address: wire.append(address[0])
+                send = lambda self, data: wire.append(data)
+                recv = lambda self, size: self.reply.pop(0)
+
+            with patch.object(whois_rdap.whois.NICClient, "get_socket", lambda self: Peer()):
+                whois_rdap.whois_lookup(name)
+            self.assertEqual(wire, [server, sent])
+
+
 class WhoisHelperErrors(unittest.TestCase):
     def test_a_bad_redis_url_is_refused_without_quoting_it(self):
         env = dict(os.environ, DNSGEEO_WHOIS_REDIS_URL="redis://:FAKEpw/tail@127.0.0.1:1/0")
