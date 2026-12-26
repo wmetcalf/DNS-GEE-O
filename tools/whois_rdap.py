@@ -666,14 +666,16 @@ def main():
         # The caller kills this process at --timeout, and the saved answer would be lost with it.
         deadline = started + max(args.timeout * 0.75, args.timeout - 3)
         why = "no answer in time" if time.monotonic() >= deadline else ""
-        if fresh and not why:
-            why = refresh_refused(root, redis_client, cache_path)
         if not why:
             done = []
 
             def ask():
                 try:
-                    done.append(_query_root(root, saved))
+                    no = refresh_refused(root, redis_client, cache_path) if fresh else ""
+                    if no:
+                        done.append((root, {"whois_error": no}, False, None))
+                    elif time.monotonic() < deadline:
+                        done.append(_query_root(root, saved))
                 except Exception as exc:
                     done.append((root, {"domain": root, "whois_error": str(exc) or type(exc).__name__}, False, None))
 

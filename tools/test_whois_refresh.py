@@ -157,6 +157,16 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(new["whois_error"], "no answer in time")
         self.assertNotIn("cache_hit", new)
 
+    def test_a_limit_check_that_stalls_gives_the_saved_answer_in_time(self):
+        self.save("example.com")
+        redis, started = FakeRedis(), time.monotonic()
+        with patch.object(redis, "incr", lambda k: time.sleep(1.2) or 1):
+            got = self.run_tool("example.com", redis=redis, timeout="1")
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertSaved(got, "no answer in time")
+            time.sleep(0.8)
+        self.assertEqual(self.calls, [], "too late to ask a registry")
+
     def test_no_time_left_asks_nobody_and_uses_no_limit(self):
         self.save("example.com")
         self.assertSaved(self.run_tool("example.com", timeout="0"), "no answer in time")
