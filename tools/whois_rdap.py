@@ -6,10 +6,18 @@ import json
 import os
 import re
 import sys
+import tempfile
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import whois
+
+try:
+    import idna   # IDNA 2008 (RFC 5892 contextual rules); the stdlib 'idna' codec is IDNA 2003 and MAPS the joiners AWAY
+except ImportError:   # pragma: no cover — requirements.txt names it; a bare checkout without it refuses the context codepoints
+    idna = None
 from publicsuffixlist import PublicSuffixList
 
 DDNS_SUFFIX_PROVIDERS = {
@@ -70,10 +78,12 @@ def _load_afraid_public_domains():
     if _AFRAID_PUBLIC_DOMAINS is not None:
         return _AFRAID_PUBLIC_DOMAINS
 
-    candidates = [
+    lolfsaas = os.getenv("DNSGEEO_LOLFSAAS_DB", "")   # the data directory is dirname of this path (serve_all.sh, data_refresh.py agree)
+    candidates = [   # the configured path FIRST, like _get_psl: the image's baked copy always exists in the container and used to win over it
+        os.getenv("DNSGEEO_AFRAID_DOMAINS_PATH", ""),
+        os.path.join(os.path.dirname(lolfsaas) or "/app/data", "afraid_public_domains.txt") if lolfsaas else "",   # a bare filename means /app/data, as serve_all.sh and data_refresh.py read it — not the CWD   # the relocated data dir: what the image sync writes and the Redis loader reads
         os.path.join(os.path.dirname(__file__), "..", "data", "afraid_public_domains.txt"),
         os.path.join(os.path.dirname(__file__), "data", "afraid_public_domains.txt"),
-        os.getenv("DNSGEEO_AFRAID_DOMAINS_PATH", ""),
     ]
     for path in candidates:
         if not path:
@@ -83,14 +93,22 @@ def _load_afraid_public_domains():
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     _AFRAID_PUBLIC_DOMAINS = frozenset(
-                        line.strip().lower() for line in f if line.strip()
+                        _canonical_or_raw(line.strip().lower()) for line in f if line.strip()   # the list carries xn-- entries; the root compared against it is the canonical U-label form
                     )
                 return _AFRAID_PUBLIC_DOMAINS
-            except OSError:
+            except (OSError, UnicodeDecodeError):   # a file that is not UTF-8 is no list, not the end of the whole WHOIS batch
                 pass
 
     _AFRAID_PUBLIC_DOMAINS = frozenset()
     return _AFRAID_PUBLIC_DOMAINS
+
+
+def _canonical_or_raw(name):
+    """A list entry in the spelling the canonical root is compared against; an entry IDNA refuses stays as it is."""
+    try:
+        return canonical_hostname(name)
+    except ValueError:
+        return name
 
 
 def is_afraid_public_registration(domain):
@@ -166,7 +184,7 @@ def parse_args():
     parser.add_argument(
         "--workers",
         type=int,
-        default=int(os.getenv("DNSGEEO_WHOIS_WORKERS", "8")),
+        default=_env_int("DNSGEEO_WHOIS_WORKERS", 8),
         help=(
             "Number of parallel workers for RDAP+WHOIS lookups across distinct "
             "root domains (each worker handles one root domain end-to-end). "
@@ -211,6 +229,16 @@ def ensure_aware(value):
     return value.replace(tzinfo=dt.timezone.utc)
 
 
+def psl_owner_from_comment(comment):
+    """The organisation named by a PSL private-section comment, or '' when the line is not an owner:
+    a section marker, 'Submitted by ...', or a person with an e-mail address. Blocks read
+    `// Org : URL` or a bare `// Org`, so the colon is optional (tools/data_refresh.py applies the
+    same rule to the redis hash it builds — the two producers of psl_private_owner must agree)."""
+    if comment.startswith("===") or "Submitted by" in comment or "@" in comment or "<" in comment:
+        return ""
+    return (comment.split(":", 1)[0] if ":" in comment else comment).strip()
+
+
 def load_psl_private_rules():
     global _PSL_PRIVATE_OWNER_BY_SUFFIX, _PSL_PRIVATE_RULES
     if _PSL_PRIVATE_RULES is not None and _PSL_PRIVATE_OWNER_BY_SUFFIX is not None:
@@ -218,6 +246,7 @@ def load_psl_private_rules():
 
     owners = {}
     rules = []
+    block_has_owner = False
     # publicsuffixlist stores the PSL data in its package
     import publicsuffixlist
     env_psl_path = os.environ.get("DNSGEEO_PSL_PATH", "")
@@ -239,14 +268,14 @@ def load_psl_private_rules():
                 if not in_private:
                     continue
                 if not line:
+                    block_has_owner = False   # a blank line starts a new block: its first eligible comment is the owner
                     continue
                 if line.startswith("//"):
-                    comment = line[2:].strip()
-                    if "Submitted by" in comment:
-                        continue
-                    if ":" in comment:
-                        current_owner = comment.split(":", 1)[0].strip()
+                    owner = psl_owner_from_comment(line[2:].strip())
+                    if owner and not block_has_owner:
+                        current_owner, block_has_owner = owner, True
                     continue
+                block_has_owner = False   # a rule line ends the block (the next comment names the next owner)
                 rule_raw = line.split()[0]
                 is_exception = rule_raw.startswith("!")
                 rule_body = rule_raw[1:] if is_exception else rule_raw
@@ -329,7 +358,7 @@ def private_suffix_info(domain):
 def psl_private_info(domain):
     domain = domain.strip().strip(".")
     if not domain:
-        return "", "", "", "", False
+        return "", "", "", "", False, False   # SIX, like every other return: the caller unpacks six
     psl = _get_psl()
     public_sld = psl.privatesuffix(domain) or ""
     public_sld = public_sld.strip(".")
@@ -391,8 +420,166 @@ def ddns_providers_by_ns(name_servers):
     return sorted(set(hits))
 
 
+def valid_hostname(name):
+    """What may reach RDAP, WHOIS and the shared cache key: letters, digits, combining marks (an IDN
+    such as उदाहरण.duckdns.org carries vowel signs that are Unicode MARKS, not word characters — a
+    \\w-only rule refused a valid name), the zero-width joiners IDNA allows in context (نامه‌ای), '-',
+    '_' and dots, 1..253 characters. The names come from an
+    unauthenticated /resolve; 'x#y.com' or 'evil.com/../x' would otherwise be interpolated into the
+    RDAP URL and the answer cached under the caller's spelling."""
+    if not name or len(name) > 1024:   # a size guard only, not the name bound: 267 codepoints pass the filter and are DELETED by UTS 46, so the caller's spelling may be far longer than the name (the bounds DNS applies are on the A-labels, below)
+        return False
+    if not all(_hostname_char(c) for c in name):
+        return False
+    try:   # a name must have ONE canonical form: what is classified, cached and looked up (see canonical_hostname)
+        canonical = canonical_hostname(name)
+    except ValueError:
+        return False
+    alabel = _alabel(canonical)   # the bounds DNS applies are on the A-labels (a 17-label CJK name is 70 characters as U-labels and 257 on the wire)
+    return len(alabel) <= 253 and all(1 <= len(label) <= 63 for label in alabel.split("."))   # 1..63: an EMPTY label (evil.duckdns..org) is dropped by the PSL matcher but not by the DDNS one, and the row named a domain the caller never sent
+
+
+def _hostname_char(c):
+    """ASCII: letters, digits, '.', '_', '-' only (the argv/URL hazards — '/', '#', '?', '@', ':', space — are all
+    ASCII). Non-ASCII: anything but a separator, a control or an unlisted format character; whether it is a
+    NAME is canonical_hostname's ruling, and an emoji (category So) is one on the wire (xn--ls8h.la exists)."""
+    if c.isascii():
+        return c in "._-" or c.isalnum()
+    if c in "\u3002\uff0e\uff61":   # the ideographic/fullwidth full stops UTS 46 maps to '.': a label boundary is the caller's dot, never a mapping's
+        return False
+    return c in _IDNA_CONTEXT or not unicodedata.category(c).startswith(("Z", "C"))
+
+
+def canonical_hostname(name):
+    """The ONE spelling every other step works on. The invariant, stated once so it is not re-derived: a Unicode
+    spelling that is a name and its A-label canonicalise identically; an xn-- label that is the A-label of NO valid
+    name (bad punycode, a non-canonical or refused decode) is an opaque ASCII label, its own name on the wire,
+    never answered as another and never voided. UTS 46 mapping (case, width, ignorables) then IDNA 2008, back
+    to U-labels. `evil.ｄuckdns.org` (fullwidth d) and `evil.xn--90amc.xn--p1acf` are then the names the PSL
+    private rules and the DDNS suffix table are written in — the raw spelling matched neither and was answered
+    'not private' with duckdns.org's registrar, and 267 ignorable codepoints each minted a fresh cache key for one
+    A-label. The caller's spelling stays in the answer's `domain`. Raises ValueError for a Unicode label IDNA
+    refuses; an xn-- label it refuses is kept opaque, as above."""
+    labels = [_canonical_label(label) for label in name.split(".")]
+    if any("." in label for label in labels):   # a mapping must never move a label boundary
+        raise ValueError("a label maps to more than one label")
+    return ".".join(labels)
+
+
+def _canonical_label(label):
+    """Per label, because IDNA judges labels and an ASCII label is not IDNA's to judge: `a_b` (an SRV or DKIM
+    owner name) is a DNS name IDNA 2008 refuses, so ASCII labels are only lowercased. An xn-- label is decoded
+    and JUDGED EXACTLY AS its Unicode spelling would be — one name, one verdict, whichever spelling arrives."""
+    if label.isascii():
+        low = label.lower()
+        if not low.startswith("xn--") or idna is None:
+            return low
+        try:
+            candidate = low[4:].encode("ascii").decode("punycode")
+        except (UnicodeError, ValueError):
+            return low   # not punycode at all: an ASCII label like any other, kept as it is
+        if candidate.isascii():
+            return low   # xn--a is NOT the name a: an xn-- label whose decode is ASCII is no IDN, kept as it is
+        try:
+            judged = _judge_label(candidate)
+        except ValueError:
+            judged = None
+        if judged is None or _alabel_label(judged) != low:
+            # the punycode of a NON-canonical string (a ligature ﬁ, which UTS 46 maps to 'fi'; mü<SOFT HYPHEN>nchen, whose
+            # ignorable the mapping deletes) or of something IDNA refuses: xn--jm6c is not the name fi and no registry
+            # issues such an A-label, but it IS a DNS label on the wire — kept as the opaque ASCII label it is, its own
+            # name, never answered as the mapped one (which described another domain) and never voided
+            return low
+        return judged
+    if idna is None:   # the stdlib codec is IDNA 2003 (faß.de -> fass.de, another registered name): refuse rather than mis-answer
+        raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
+    return _judge_label(label)
+
+
+def _judge_label(ulabel):
+    """The one ruling for a Unicode label: its U-label when IDNA 2008 (after UTS 46 mapping) accepts it; the
+    A-label the wire carries when the ONLY objection is a disallowed codepoint (an emoji: xn--ls8h.la exists)
+    and every other rule still holds; otherwise not a name."""
+    try:
+        return idna.decode(idna.encode(ulabel, uts46=True).decode("ascii"))
+    except idna.InvalidCodepoint as exc:
+        alabel = _wire_alabel(ulabel)
+        if alabel is None:
+            raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+        return alabel
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+
+
+def _wire_alabel(label):
+    """UTS 46 mapping then plain punycode, for a label IDNA 2008 refuses only because a codepoint is DISALLOWED.
+    idna stops at the first disallowed codepoint, so the rules it never reached are applied here by hand, with
+    its own checkers: the joiners' and middle dot's context, no leading combining mark, the hyphen rule, bidi
+    (RFC 5893 — a Hebrew letter next to a Latin one is not a label, emoji or not), and 63 octets encoded. A
+    mapping that yields a character the filter refuses (U+00A8 maps to a space plus a combining mark) is none."""
+    from idna import core as _core
+    try:
+        mapped = idna.uts46_remap(label)
+        if not mapped or mapped.isascii() or not all(c != "." and _hostname_char(c) for c in mapped):
+            return None
+        _core.check_nfc(mapped); _core.check_hyphen_ok(mapped); _core.check_initial_combiner(mapped)
+        for pos, c in enumerate(mapped):
+            cp = ord(c)
+            if _core.intranges_contain(cp, _core.idnadata.codepoint_classes["CONTEXTJ"]) and not _core.valid_contextj(mapped, pos):
+                return None
+            if _core.intranges_contain(cp, _core.idnadata.codepoint_classes["CONTEXTO"]) and not _core.valid_contexto(mapped, pos):
+                return None
+        _core.check_bidi(mapped)
+        alabel = "xn--" + mapped.encode("punycode").decode("ascii")
+        return alabel if len(alabel) <= 63 else None
+    except (idna.IDNAError, UnicodeError):
+        return None
+
+
+
+# The codepoints IDNA 2008 admits only in context (RFC 5892 appendix A): the joiners ZWNJ/ZWJ (CONTEXTJ — a Persian
+# نامه‌ای or a Devanagari conjunct) and the five CONTEXTO marks (Catalan col·legi.cat, Greek keraia, Hebrew geresh/
+# gershayim, the katakana middle dot). Category Cf/Po, so neither alnum nor a mark; the idna package rules on context.
+_IDNA_CONTEXT = "\u200c\u200d\u00b7\u0375\u05f3\u05f4\u30fb"
+
+
+def _alabel(name):
+    """The A-label (punycode) RDAP and WHOIS are asked about. IDNA 2008 via the idna package: the stdlib codec
+    is IDNA 2003 and maps ZWNJ/ZWJ to NOTHING, so python-whois's own domain.encode('idna') turned نامه‌ای.com
+    into xn--mgba3gch31f.com — a DIFFERENT registered name (نامهای.com) — and its registrar and dates were
+    cached under the caller's spelling. Raises ValueError for a name IDNA refuses (a joiner out of context)."""
+    return ".".join(_alabel_label(label) for label in name.split("."))
+
+
+def _alabel_label(label):
+    if label.isascii():   # an ASCII label (a_b included) is passed as it is, lowercased; IDNA is not asked
+        return label.lower()
+    if idna is None:   # canonical_hostname already refused every non-ASCII name on this path
+        raise ValueError("the idna package is not installed: a non-ASCII name cannot be encoded faithfully")
+    try:
+        return idna.encode(label, uts46=True).decode("ascii")   # UTS 46 maps case and width first: plain IDNA 2008 refuses an uppercase Ü outright (Bücher.example); the joiners survive (non-transitional)
+    except idna.InvalidCodepoint as exc:
+        alabel = _wire_alabel(label)
+        if alabel is None:
+            raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+        return alabel
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"not an IDNA 2008 name: {exc}") from None
+
+
+def _env_int(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"whois_rdap: {name}={raw!r} is not a number: using {default}", file=sys.stderr)
+        return default
+
+
 def rdap_lookup(domain, timeout):
-    url = f"https://rdap.org/domain/{domain}"
+    url = f"https://rdap.org/domain/{urllib.parse.quote(_alabel(domain), safe='')}"   # RFC 7482: the A-label; a U-label with a joiner is a different question
     req = urllib.request.Request(url, headers={"Accept": "application/rdap+json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read().decode("utf-8", errors="replace")
@@ -461,8 +648,16 @@ def rdap_registrar_info(rdap_data):
     return None, None
 
 
+def _iso(value):
+    """A python-whois date field as ISO text, or None: the field may be missing, a datetime, a list of them, or the RAW
+    string python-whois could not parse ('0000-00-00', 'not defined') — normalize_datetime answers None for those, and
+    calling .isoformat() on that None dropped every WHOIS field of the entry and its cache payload, for good."""
+    parsed = normalize_datetime(value) if value else None
+    return parsed.isoformat() if parsed else None
+
+
 def whois_lookup(domain):
-    res = whois.whois(domain)
+    res = whois.whois(_alabel(domain))   # python-whois encodes with the IDNA 2003 codec itself: hand it the A-label so the joiners survive
     created = normalize_datetime(res.creation_date)
     registrant_org = getattr(res, "org", None)
     registrant_address_parts = []
@@ -477,12 +672,8 @@ def whois_lookup(domain):
     registrant_address = ", ".join(dict.fromkeys(registrant_address_parts)) if registrant_address_parts else None
     return {
         "created_at": created.isoformat() if created else None,
-        "expiration_date": normalize_datetime(res.expiration_date).isoformat()
-        if res.expiration_date
-        else None,
-        "updated_date": normalize_datetime(res.updated_date).isoformat()
-        if res.updated_date
-        else None,
+        "expiration_date": _iso(res.expiration_date),   # the PARSED value is guarded: '0000-00-00'/'unknown' survive python-whois as strings and used to drop every field
+        "updated_date": _iso(res.updated_date),
         "registrar": res.registrar,
         "name_servers": list(res.name_servers) if res.name_servers else None,
         "registrant_org": registrant_org,
@@ -507,7 +698,14 @@ def load_cache(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            try:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)   # save_cache's in-place fallback holds LOCK_EX across its truncate: a reader waits it out (where the filesystem locks at all: both sides fall back to unlocked I/O on one that does not, and there a mid-write read can still see a truncated file)
+            except ImportError:   # no fcntl on this platform (Windows, where the binary and this helper also run): unlocked, as before the lock existed
+                pass
+            except OSError as exc:   # a filesystem without flock (some NFS/FUSE mounts): read unlocked rather than read {} and save one entry over the cache
+                print(f"warning: whois cache {path} cannot be locked ({exc}); reading it unlocked", file=sys.stderr)
+            return json.load(handle)   # instead of seeing a truncated file, returning {} and saving ONE entry over the whole cache
     except (OSError, ValueError):
         return {}
 
@@ -515,9 +713,51 @@ def load_cache(path):
 def save_cache(path, data):
     if not path:
         return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle)
+    path = os.path.realpath(path)   # write THROUGH a symlinked cache path, as the old open(path, "w") did: the atomic rename replaces the TARGET, not the link
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    # write-then-rename: up to DNSGEEO_WHOIS_WORKERS x the API's thread pool of these helpers share one
+    # cache file, and an in-place truncate+write under another writer left a sparse, unparseable file
+    # that load_cache then discarded forever
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    except PermissionError:
+        # the DIRECTORY refuses a temp file (a root-owned /var/cache with a cache the service user owns): the rename
+        # cannot happen, but the file itself can still be rewritten in place — under a lock, so the concurrent
+        # helpers that motivated the rename do not interleave, and load_cache takes the shared lock: a reader that
+        # lands mid-write waits for the whole file instead of reading a truncated one and saving {} + one entry over it
+        # (on a filesystem that refuses flock both sides go unlocked and that residual returns; a warning says so)
+        if not os.path.isfile(path) or not os.access(path, os.W_OK):
+            raise
+        with open(os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)), "w", encoding="utf-8") as handle:
+            try:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                pass
+            except OSError as exc:   # a filesystem without flock: write unlocked (as the old open(path, "w") did) rather than never save there
+                print(f"warning: whois cache {path} cannot be locked ({exc}); rewriting it unlocked", file=sys.stderr)
+            body = json.dumps(data)   # serialised BEFORE the truncate: a failing dump must not leave an empty cache
+            handle.truncate(0)
+            handle.write(body)
+        return
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        try:   # keep the PREVIOUS file's mode: a cache an operator made 0600 must not become 0644 on the first rewrite (mkstemp is 0600)
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:   # a NEW file: what open(path, "w") would have given it — 0666 under the process umask, so a 0077 umask still yields 0600
+            cur = os.umask(0)
+            os.umask(cur)
+            mode = 0o666 & ~cur
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def cache_entry_is_fresh(entry, ttl_hours):
@@ -563,7 +803,7 @@ def main():
     env_ttl = os.getenv("DNSGEEO_WHOIS_CACHE_TTL_HOURS")
     ttl_hours = args.cache_ttl_hours
     if ttl_hours is None:
-        ttl_hours = int(env_ttl) if env_ttl else 24
+        ttl_hours = _env_int("DNSGEEO_WHOIS_CACHE_TTL_HOURS", 24)   # a typo here failed EVERY request while /health stayed green
 
     redis_url = os.getenv("DNSGEEO_WHOIS_REDIS_URL", "")
     redis_client = None
@@ -580,8 +820,15 @@ def main():
 
     roots = []
     domain_to_root = {}
+    invalid = set()
+    canonical = {}   # caller's spelling -> the one form classified, cached and looked up (the answer keeps the spelling)
     for domain in inputs:
-        root = root_domain(domain)
+        if not valid_hostname(domain.strip().strip(".")):
+            invalid.add(domain)   # answered by name below; never looked up, never a cache key
+            domain_to_root[domain] = ""
+            continue
+        canonical[domain] = canonical_hostname(domain.strip().strip("."))
+        root = root_domain(canonical[domain])
         domain_to_root[domain] = root
         if root and root not in roots:
             roots.append(root)
@@ -730,11 +977,14 @@ def main():
 
     results = []
     for domain in inputs:
+        if domain in invalid:
+            results.append({"domain": domain, "error": "invalid hostname", "whois_error": "invalid hostname"})   # whois_error is the field the Go wrapper forwards (whois_tool.go); "error" alone vanished in the CLI/API output
+            continue
         root = domain_to_root.get(domain, "")
         root_entry, cache_hit = root_results.get(root, ({"domain": root}, False))
         entry = copy.deepcopy(root_entry)
         entry["domain"] = domain
-        public_sld, private_sld, private_suffix, private_owner, is_private, private_supported = psl_private_info(domain)
+        public_sld, private_sld, private_suffix, private_owner, is_private, private_supported = psl_private_info(canonical[domain])
         if private_supported:
             if public_sld:
                 entry["psl_public_registrable_domain"] = public_sld
@@ -748,7 +998,7 @@ def main():
                 if private_owner:
                     entry["psl_private_owner"] = private_owner
             entry["psl_is_private"] = is_private
-        suffix_provider = ddns_provider_by_suffix(domain)
+        suffix_provider = ddns_provider_by_suffix(canonical[domain])
         if suffix_provider:
             entry["ddns_provider_by_suffix"] = suffix_provider
         ns_providers = ddns_providers_by_ns(entry.get("name_servers"))
@@ -764,7 +1014,10 @@ def main():
         results.append(entry)
 
     if cache_dirty and not args.no_cache:
-        save_cache(cache_path, cache)
+        try:
+            save_cache(cache_path, cache)
+        except OSError as exc:   # the cache is an optimisation: a store that refuses it must not cost the caller the results just collected
+            print(f"warning: whois cache not saved to {cache_path}: {exc}", file=sys.stderr)
 
     if args.pretty:
         print(json.dumps(results, indent=2, sort_keys=False))

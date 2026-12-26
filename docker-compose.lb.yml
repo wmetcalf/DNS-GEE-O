@@ -1,17 +1,39 @@
 x-dnsgeeo: &dnsgeeo
+  # the REST API is each replica's liveness (serve_all.sh exits when it dies); nginx only
+  # skips a dead upstream — something has to bring it back
+  restart: unless-stopped
+  # serve_all.sh drains in-flight resolves for DNSGEEO_STOP_GRACE_S (20 s below) and may be mid-probe
+  # (5 s) when the stop lands; give it room inside docker's own limit instead of the 10 s default
+  stop_grace_period: ${DNSGEEO_STOP_GRACE_PERIOD:-30s}
+  healthcheck:
+    test: ["CMD", "sh", "/app/tools/healthcheck.sh"]   # the API at the address it bound (DNSGEEO_API_HOST/PORT), like the supervisor's own probe
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 5m
   build: .
   dns:
     - 8.8.8.8
     - 8.8.4.4
   environment:
     DNSGEEO_DOH: "true"
+    # the MCP switch serve_all.sh reads; set DNSGEEO_MCP=0 on the host to run the API alone
+    DNSGEEO_MCP: "${DNSGEEO_MCP:-true}"
+    # paired with stop_grace_period above: the drain must stay under docker's stop timeout — set
+    # DNSGEEO_STOP_GRACE_PERIOD (docker's own limit, default 30s) in .env alongside it, ~10 s higher
+    DNSGEEO_STOP_GRACE_S: "${DNSGEEO_STOP_GRACE_S:-20}"
     DNSGEEO_SIGNALS: "true"
     DNSGEEO_TRANCO_TIER: "1m"
     DNSGEEO_WHOIS_REDIS_URL: redis://redis:6379/0
     DNSGEEO_WHOIS_CACHE_TTL_HOURS: "48"
     # MAXMIND_LICENSE_KEY: "YOUR_MAXMIND_LICENSE_KEY"
   volumes:
-    - ./data:/app/data
+    - ./data:/geoip:ro
+    # ONE named volume shared by the four replicas: the databases and signal lists are fetched
+    # once and kept across recreates instead of four times per `up` (eight concurrent GeoLite2
+    # requests on one license key was how MaxMind throttling reached this stack). Refreshes take
+    # turns on a lock in the volume and land files by staging-then-rename, so no reader sees a torn file.
+    - dnsgeeo-data:/app/data
   depends_on:
     - redis
 
@@ -27,9 +49,13 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
 
   lb:
-    image: nginx:1.27-alpine
+    # 1.27.3+ for re-resolvable upstreams (`resolve` in tools/nginx-lb.conf); a floating 1.27 tag cached
+    # before that release fails at config parse. The ONLY ingress: it must come back like the replicas do.
+    image: nginx:1.27.5-alpine
+    restart: unless-stopped
     ports:
       - "8080:8080"
       - "9091:9090"
@@ -40,3 +66,8 @@ services:
       - dnsgeeo-4
     volumes:
       - ./tools/nginx-lb.conf:/etc/nginx/nginx.conf:ro
+
+volumes:
+  dnsgeeo-data:
+
+    name: dnsgeeo-data   # the REAL docker volume name (else compose prefixes the project: dnsgeeo_dnsgeeo-data), so the README's migration command and `docker volume` commands name it as written

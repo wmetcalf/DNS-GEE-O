@@ -15,6 +15,8 @@ ENV DNSGEEO_LOLFSAAS_DB=/app/data/lolfsaas.json
 ENV DNSGEEO_PSL_PATH=/app/data/public_suffix_list.dat
 COPY --from=builder /app/bin/dnsgeeo /app/bin/dnsgeeo
 COPY data ./data
+# a second copy the volume never shadows: serve_all.sh syncs it into /app/data at start
+COPY data ./data-image
 COPY tools ./tools
 RUN apt-get update \
   && apt-get install -y --no-install-recommends whois \

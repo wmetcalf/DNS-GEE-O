@@ -20,10 +20,10 @@ docker-down:
 	@docker compose down
 
 api:
-	@python -m tools.api_server
+	@python3 -m tools.api_server
 
 mcp:
-	@python -m tools.mcp_server
+	@python3 -m tools.mcp_server
 
 install-whois:
 	@tools/install_whois_tool.sh

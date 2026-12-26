@@ -11,11 +11,45 @@ services:
       # Optional: enable GeoLite2 auto-download at container start.
       # MAXMIND_LICENSE_KEY: "YOUR_MAXMIND_LICENSE_KEY"
       DNSGEEO_DOH: "true"
+      # the MCP switch serve_all.sh reads; set DNSGEEO_MCP=0 on the host to run the API alone
+      DNSGEEO_MCP: "${DNSGEEO_MCP:-true}"
+      # paired with stop_grace_period below: the drain must stay under docker's stop timeout — set
+      # DNSGEEO_STOP_GRACE_PERIOD (docker's own limit, default 30s) in .env alongside it, ~10 s higher
+      DNSGEEO_STOP_GRACE_S: "${DNSGEEO_STOP_GRACE_S:-20}"
       DNSGEEO_SIGNALS: "true"
       DNSGEEO_TRANCO_TIER: "1m"
       DNSGEEO_WHOIS_REDIS_URL: redis://redis:6379/0
       DNSGEEO_WHOIS_CACHE_TTL_HOURS: "48"
+    # The GeoLite2 databases (data/*.mmdb) are licensed and gitignored — the image never
+    # carries them. The host's ./data is mounted READ-ONLY as a seed: serve_all.sh copies the
+    # .mmdb files into /app/data at start. Mounting ./data read-write would let the root
+    # container's forced refresh overwrite git-tracked files in your checkout.
+    volumes:
+      - ./data:/geoip:ro
+      # /app/data is where the seeded/auto-downloaded databases and the refreshed signal lists
+      # LIVE; without a volume it was the container's writable layer, thrown away on every
+      # recreate — with MAXMIND_LICENSE_KEY that meant ~80 MB re-fetched from MaxMind per `up`
+      - dnsgeeo-data:/app/data
+    # the REST API is this container's liveness (serve_all.sh exits when it dies)
+    restart: unless-stopped
+    # serve_all.sh drains in-flight resolves for DNSGEEO_STOP_GRACE_S (20 s below) and may be mid-probe
+    # (5 s) when the stop lands; give it room inside docker's own limit instead of the 10 s default
+    stop_grace_period: ${DNSGEEO_STOP_GRACE_PERIOD:-30s}
+    healthcheck:
+      test: ["CMD", "sh", "/app/tools/healthcheck.sh"]   # the API at the address it bound (DNSGEEO_API_HOST/PORT), like the supervisor's own probe
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # the first start downloads the signal lists (and the GeoIP databases when a key is
+      # set) BEFORE the API binds; that is not unhealthy, it is slow
+      start_period: 5m
     depends_on:
       - redis
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
+
+volumes:
+  dnsgeeo-data:
+
+    name: dnsgeeo-data   # the REAL docker volume name (else compose prefixes the project: dnsgeeo_dnsgeeo-data), so the README's migration command and `docker volume` commands name it as written

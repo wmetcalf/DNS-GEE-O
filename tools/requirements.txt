@@ -4,6 +4,7 @@ mcp==1.27.0
 pydantic==2.13.3
 pydantic-settings==2.14.0
 python-whois==0.9.5
+idna>=3.7   # whois_rdap: IDNA 2008 A-labels (the stdlib codec drops the joiners a Persian or Indic name carries)
 publicsuffixlist>=1.0.2
 redis==5.2.1
 uvicorn==0.35.0

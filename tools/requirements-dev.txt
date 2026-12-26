@@ -1,0 +1,6 @@
+# Test and maintenance dependencies: installed by CI (.github/workflows/ci.yml) alongside tools/requirements.txt,
+# NOT by the Dockerfile — nothing in the running image imports them.
+pytest
+httpx==0.28.1           # fastapi.testclient (starlette) needs it: without it 13 REST-surface tests skip silently
+beautifulsoup4==4.14.3  # tools/scrape_afraid_registry.py (a maintenance tool) and its tests
+pyyaml>=6.0             # tools/test_pairs.py reads both compose files; today only a transitive dependency of fastmcp, and a resolution change away from a silent skip

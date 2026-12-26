@@ -16,3 +16,5 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+# runtime-refreshed lists (~57 MB when data_refresh.py was run locally): fetched in the container, shadowed by the volume
+data/sublime/
