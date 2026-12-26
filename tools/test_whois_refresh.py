@@ -147,6 +147,16 @@ class RefreshTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertSaved(got, "no answer")
 
+    def test_a_name_with_nothing_saved_cannot_cost_the_others_their_answers(self):
+        self.save("example.com")
+        started = time.monotonic()
+        with patch.object(self, "whois", lambda d: time.sleep(8)):
+            saved, new = self.run_tool("example.com", "example.org", timeout="1")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertSaved(saved, "no answer in time")
+        self.assertEqual(new["whois_error"], "no answer in time")
+        self.assertNotIn("cache_hit", new)
+
     def test_no_time_left_asks_nobody_and_uses_no_limit(self):
         self.save("example.com")
         self.assertSaved(self.run_tool("example.com", timeout="0"), "no answer in time")

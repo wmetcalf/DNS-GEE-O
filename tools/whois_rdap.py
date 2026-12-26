@@ -657,11 +657,12 @@ def main():
             if not refresh:
                 return root, saved, True, None
             return _refresh_root(root, saved, fresh)
-        return _query_root(root)
+        return _refresh_root(root, None, False) if refresh else _query_root(root)
 
     def _refresh_root(root, saved, fresh):
         """Look `root` up although an answer is saved. When that is refused, fails or takes
-        too long, the answer is the saved one, dated, with the reason beside it."""
+        too long, the answer is the saved one, dated, with the reason beside it. A root with
+        nothing `saved` keeps the same time, or it would cost the others theirs."""
         # The caller kills this process at --timeout, and the saved answer would be lost with it.
         deadline = started + max(args.timeout * 0.75, args.timeout - 3)
         why = "no answer in time" if time.monotonic() >= deadline else ""
@@ -674,7 +675,7 @@ def main():
                 try:
                     done.append(_query_root(root, saved))
                 except Exception as exc:
-                    done.append((root, {"whois_error": str(exc) or type(exc).__name__}, False, None))
+                    done.append((root, {"domain": root, "whois_error": str(exc) or type(exc).__name__}, False, None))
 
             thread = threading.Thread(target=ask, daemon=True)
             thread.start()
@@ -682,10 +683,12 @@ def main():
             if done:
                 entry = done[0][1]
                 why = entry.get("whois_error") or entry.get("rdap_error") or ""
-                if not why:
+                if not why or saved is None:
                     return done[0]
             else:
                 why = "no answer in time"
+        if saved is None:
+            return root, {"domain": root, "whois_error": why}, False, None
         saved["whois_refresh_error"] = " ".join(why.split())[:300]
         return root, saved, True, None
 
