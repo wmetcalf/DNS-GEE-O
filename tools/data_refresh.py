@@ -703,7 +703,19 @@ def refresh_geoip(refresh_hours):
         FAILURES.append("geoip_fetch")
 
 
-def main():
+def signals_lost(redis_url):
+    """Redis answers and holds NONE of the lists: it restarted without its data. One missing list
+    is not that (its source may be failing for days), nor is a redis that cannot be asked."""
+    try:
+        import redis
+        return not redis.from_url(redis_url, socket_timeout=3, socket_connect_timeout=3).exists(*SIGNAL_LIVE_KEYS)
+    except Exception:  # noqa: BLE001 — cannot ask: the next turn does
+        return False
+
+
+def main(mode=""):
+    """`--signals-lost`: exit 0 when the lists are gone from redis, 1 when not. `--reload-lost`: load
+    them again from the volume, if they still are (a sibling replica may have been first)."""
     FAILURES.clear()   # run state, not process state: the import entry point may call main() more than once
     raw = os.environ.get("DNSGEEO_DATA_REFRESH_HOURS", "").strip()
     try:
@@ -724,18 +736,23 @@ def main():
         effective_hours = 10**9   # every present file is kept as it is; an absent one is reported, not fetched
         log("offline (DNSGEEO_SKIP_DATA_REFRESH): no downloads; loading the volume's copies")
 
-    refresh_geoip(effective_hours)
-    refresh_lolfsaas(lolfsaas_path, effective_hours)
-    refresh_psl(psl_path, effective_hours)
-
-    # Signal data refresh (only when signals are enabled)
+    # Signals only when enabled
     from server_common import env_bool   # the same spelling rule as the API and the supervisor's gate (sibling path inserted at import)
-    if env_bool("DNSGEEO_SIGNALS"):
-        redis_url = os.environ.get("DNSGEEO_SIGNALS_REDIS")
-        if not redis_url:
-            redis_url = os.environ.get(
-                "DNSGEEO_WHOIS_REDIS_URL", "redis://localhost:6379/0"
-            )
+    signals_on = env_bool("DNSGEEO_SIGNALS")
+    redis_url = (os.environ.get("DNSGEEO_SIGNALS_REDIS")
+                 or os.environ.get("DNSGEEO_WHOIS_REDIS_URL", "redis://localhost:6379/0"))
+    if mode:
+        lost = signals_on and signals_lost(redis_url)
+        if mode == "--signals-lost" or not lost:
+            return 0 if lost or mode != "--signals-lost" else 1
+        log("redis holds none of the signal lists (restarted without its data?): loading them again")
+        effective_hours = 10**9   # what the volume has: a download is the daily refresh's
+    else:
+        refresh_geoip(effective_hours)
+        refresh_lolfsaas(lolfsaas_path, effective_hours)
+        refresh_psl(psl_path, effective_hours)
+
+    if signals_on:
         tranco_tier = os.environ.get("DNSGEEO_TRANCO_TIER", "10k")
         data_dir = os.path.dirname(lolfsaas_path) or "/app/data"
         refresh_signals(redis_url, tranco_tier, data_dir, effective_hours, lolfsaas_path=lolfsaas_path, psl_path=psl_path)
@@ -753,4 +770,4 @@ if __name__ == "__main__":
     def _term(*_):
         raise SystemExit(143)
     signal.signal(signal.SIGTERM, _term)
-    raise SystemExit(main())
+    raise SystemExit(main(*sys.argv[1:2]))

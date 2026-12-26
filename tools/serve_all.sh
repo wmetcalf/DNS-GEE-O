@@ -394,8 +394,19 @@ if [ "$DATA_REFRESH_HOURS" -gt 0 ] 2>/dev/null; then
   REFRESH_SECONDS="$(num_or "${DNSGEEO_DATA_REFRESH_SECONDS:-$((DATA_REFRESH_HOURS * 3600))}" $((DATA_REFRESH_HOURS * 3600)) DNSGEEO_DATA_REFRESH_SECONDS)"   # seconds override: tests
   [ "$REFRESH_SECONDS" -ge 1 ] || REFRESH_SECONDS=$((DATA_REFRESH_HOURS * 3600))
   (
+    # a minute at a time when signals are on: a redis that restarts without its data is loaded again
+    # now, not at the next refresh (every lookup is an error until then)
+    step="$REFRESH_SECONDS"
+    if [ "$(bool_or "${DNSGEEO_SIGNALS:-}" 0 DNSGEEO_SIGNALS)" = "1" ] && [ "$step" -gt 60 ]; then step=60; fi
     while true; do
-      sleep "$REFRESH_SECONDS"
+      left="$REFRESH_SECONDS"
+      while [ "$left" -gt "$step" ]; do
+        sleep "$step"; left=$((left - step))
+        if "$PY" "$TOOLS/data_refresh.py" --signals-lost 2>/dev/null; then
+          locked_refresh --reload-lost 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
+        fi
+      done
+      sleep "$left"
       locked_refresh 2>&1 | while IFS= read -r line; do echo "[data-refresh] $line"; done >&2
     done
   ) &

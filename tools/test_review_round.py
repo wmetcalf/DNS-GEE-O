@@ -111,6 +111,36 @@ class WhoisHelperErrors(unittest.TestCase):
         self.assertEqual(b["whois_error"], "invalid hostname")     # about the caller's own name
 
 
+class LostSignals(unittest.TestCase):
+    def test_only_a_redis_that_answers_and_holds_no_list_is_loaded_again(self):
+        import redis
+        from tools import data_refresh
+
+        def held(keys=None):
+            def exists(*asked):
+                if keys is None:
+                    raise redis.ConnectionError("down")
+                return len(set(asked) & set(keys))
+            return lambda url, **kw: type("R", (), {"exists": staticmethod(exists)})
+
+        for keys, lost in (((), True), (("signals:nrd",), False), (("dnsgeeo:whois:a.test",), True), (None, False)):
+            with patch.object(redis, "from_url", held(keys)), patch.dict(os.environ, {"DNSGEEO_SIGNALS": "1"}), \
+                    patch.object(data_refresh, "refresh_signals") as load, \
+                    patch.object(data_refresh, "refresh_geoip") as other:
+                self.assertEqual(data_refresh.main("--signals-lost"), 0 if lost else 1, keys)
+                load.assert_not_called()
+                self.assertEqual(data_refresh.main("--reload-lost"), 0)
+                self.assertEqual(load.call_count, int(lost), keys)
+                other.assert_not_called()
+
+    def test_the_binary_knows_the_same_lists(self):
+        import re
+        from tools import data_refresh
+        with open(os.path.join(REPO, "internal", "dnsgeeo", "signals.go")) as f:
+            block = f.read().split("var signalKeys = ", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(sorted(re.findall(r'"(signals:\w+)"', block)), sorted(data_refresh.SIGNAL_LIVE_KEYS))
+
+
 class Redaction(unittest.TestCase):
     def test_a_password_with_a_double_quote_is_redacted_whole(self):
         # Go prints the URL with %q: the quote inside it arrives escaped, and the pattern stopped there
