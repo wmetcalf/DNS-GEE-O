@@ -385,7 +385,7 @@ func ResolveAndEnrichBatch(ctx context.Context, r *RRResolver, inputs []string, 
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			host := strings.TrimSpace(strings.TrimSuffix(token, "."))
+			host := hostToken(token)
 			if host == "" {
 				results[idx] = HostResult{Domain: host, Resolved: false, Error: "lookup_failed"}
 				return

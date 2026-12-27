@@ -31,6 +31,14 @@ type SignalResult struct {
 	LOLFSaaS                *LOLFSaaSMatch `json:"lolfsaas,omitempty"`
 }
 
+// signalKeys is every list the loader writes (SIGNAL_LIVE_KEYS in tools/data_refresh.py).
+var signalKeys = []string{
+	"signals:free_subdomain_hosts", "signals:suspicious_tlds", "signals:free_file_hosts",
+	"signals:free_email_providers", "signals:disposable_email_providers", "signals:parked_nameservers",
+	"signals:url_shorteners", "signals:tranco", "signals:lolfsaas", "signals:psl_private",
+	"signals:ddns_suffixes", "signals:ddns_domains", "signals:nrd", "signals:afraid_public_reg",
+}
+
 // SignalEngine queries Redis for domain intelligence signals.
 type SignalEngine struct {
 	client *redis.Client
@@ -90,6 +98,10 @@ func (e *SignalEngine) Lookup(ctx context.Context, domain string, nameservers []
 	suffixes := decomposeSuffixes(domain)
 
 	pipe := e.client.Pipeline()
+
+	// None of the lists there (a redis that restarted without its data, or nothing loaded yet):
+	// every lookup below would miss, and a miss reads as "not listed".
+	loadedCmd := pipe.Exists(ctx, signalKeys...)
 
 	// Boolean set lookups (exact match on full domain)
 	freeEmailCmd := pipe.SIsMember(ctx, "signals:free_email_providers", domain)
@@ -166,6 +178,9 @@ func (e *SignalEngine) Lookup(ctx context.Context, domain string, nameservers []
 	// when the domain isn't in the sorted set — we check individual commands below.
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
 		return nil, fmt.Errorf("signals: redis pipeline failed: %w", err)
+	}
+	if loadedCmd.Val() == 0 {
+		return nil, fmt.Errorf("signals: the lists are not loaded")
 	}
 
 	// Assemble result

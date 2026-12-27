@@ -102,10 +102,12 @@ def scrape_all(delay=DEFAULT_DELAY, max_pages=None):
     all_domains = []
     page = 1
     total_pages = None
+    complete = False   # True only when the registry's own end was reached (its last page, or the first non-public row)
 
     while True:
         if max_pages and page > max_pages:
             print(f"Reached max pages limit ({max_pages})", file=sys.stderr)
+            complete = True   # the OPERATOR's limit, not a failure: --max-pages N writes its N pages (the truncation guard is for the registry stopping early)
             break
 
         label = f"Page {page}" + (f"/{total_pages}" if total_pages else "")
@@ -122,6 +124,7 @@ def scrape_all(delay=DEFAULT_DELAY, max_pages=None):
 
         if not domains:
             print("no domains found, stopping", file=sys.stderr)
+            complete = total_pages is not None and page >= total_pages   # an empty page is the registry's end only when the page count is KNOWN and reached: with an unparsable title, an empty page is just as likely a soft-block
             break
 
         public_count = 0
@@ -140,16 +143,18 @@ def scrape_all(delay=DEFAULT_DELAY, max_pages=None):
                 f"Hit non-public domain type on page {page}, stopping.",
                 file=sys.stderr,
             )
+            complete = True
             break
 
         if total_pages and page >= total_pages:
             print("Reached last page.", file=sys.stderr)
+            complete = True
             break
 
         page += 1
         time.sleep(delay)
 
-    return all_domains
+    return all_domains, complete
 
 
 def main():
@@ -186,9 +191,25 @@ def main():
         default=50.0,
         help="Max allowed percentage shrink vs existing file (default: 50)",
     )
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Write the list even when the scrape did not reach the registry's last page (default: refuse)",
+    )
     args = parser.parse_args()
 
-    domains = scrape_all(delay=args.delay, max_pages=args.max_pages)
+    domains, complete = scrape_all(delay=args.delay, max_pages=args.max_pages)
+
+    if not complete and not args.allow_partial:
+        # a mid-scrape failure used to write whatever had been collected and exit 0: the halved list then
+        # became the next run's shrink baseline, and about half of afraid.org's public registrations
+        # silently stopped being flagged
+        print(
+            f"ERROR: the scrape stopped before the registry's last page ({len(domains)} domains collected). "
+            "Refusing to write a truncated list (--allow-partial overrides).",
+            file=sys.stderr,
+        )
+        return 1
 
     if not domains:
         print("ERROR: No domains scraped.", file=sys.stderr)
@@ -210,7 +231,8 @@ def main():
             existing_count = sum(1 for line in f if line.strip())
         if existing_count > 0:
             shrink_pct = (1 - len(domains) / existing_count) * 100
-            if shrink_pct > args.max_shrink_pct:
+            if shrink_pct >= args.max_shrink_pct and shrink_pct > 0:   # "max allowed shrink is N%" reads as inclusive: exactly N% is refused too — but
+                # an UNCHANGED size is no shrink at all, whatever the tolerance (--max-shrink-pct 0 refused every same-size refresh)
                 print(
                     f"ERROR: New list ({len(domains)}) is {shrink_pct:.1f}% smaller than "
                     f"existing ({existing_count}). Max allowed shrink is {args.max_shrink_pct}%. "

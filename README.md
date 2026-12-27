@@ -349,9 +349,63 @@ This repo includes a Python REST API and MCP server that wrap the CLI.
 docker compose up --build
 ```
 
+The compose mounts `./data` read-only at `/geoip` as a seed: put your `GeoLite2-City.mmdb` and
+`GeoLite2-ASN.mmdb` there and the container copies them into place at start (they are licensed
+and never baked into the image; alternatively set `MAXMIND_LICENSE_KEY` for the auto-download).
+Without either, the API answers with empty geo/ASN and says so at startup. The databases and the
+refreshed signal lists live in the `dnsgeeo-data` named volume (`/app/data`), so they survive
+`docker compose up --build` and are fetched once (the volume's real docker name is `dnsgeeo-data`, not project-prefixed, so the
+`docker volume` commands below name it as written — which also means two independent deployments on ONE host share it unless
+one overrides the name) — the `-lb` compose shares that one volume across
+its four replicas, and every refresh — the startup one and the daily one — takes turns on a lock in it, so
+the GeoLite2 databases are downloaded once per refresh, not four times. Files the image ships in `data/`
+(the hand-maintained `afraid_public_domains.txt`) are synced into the volume at start the way a package
+manager treats a config file: a file the runtime never changed follows a rebuilt image, a file the refresh
+rewrote is the volume's. Leftover download temporaries older than an hour are swept at start. The scraper that
+regenerates `afraid_public_domains.txt` (`tools/scrape_afraid_registry.py`) refuses to write a scrape that stopped
+before the registry's last page and exits 1 — a truncated list would become the next run's shrink baseline —
+unless `--allow-partial` says so. `DNSGEEO_MCP=0` runs the REST API without the MCP server (any other spelling
+than 1/true/yes/on or 0/false/no/off is logged and takes the default, on); if the MCP server exits, the
+API keeps serving. A `docker stop` exits 0 at any point (the drain stays under docker's stop timeout), including during the startup refresh;
+the API ending on its own exits the container non-zero (its own status, or 1), and an API with a
+resolve stuck past its own timeout (`/health/deep`, three probes 30 s apart, after a 5-minute grace) is ended the same
+way, so `restart: unless-stopped` brings back a fresh one in both cases.
+
+**Renamed volume (deployments of this branch before the volume was named):** the volume used to be
+project-prefixed (`dnsgeeo_dnsgeeo-data`, or `<project>_dnsgeeo-data`); `docker compose up` now binds
+`dnsgeeo-data` and leaves the old one dangling. Copy it across once:
+`docker run --rm -v dnsgeeo_dnsgeeo-data:/src:ro -v dnsgeeo-data:/dst busybox cp -a /src/. /dst/`
+(then `docker volume rm dnsgeeo_dnsgeeo-data`).
+
+**Migrating from the old `./data` bind mount:** the volume is seeded from the image (which carries no
+`data/sublime/` lists) and by the first refresh. Curated lists, a pinned `lolfsaas.json` or PSL that lived in
+`./data` are NOT picked up on their own — copy them into the volume once, before the first `up`:
+`docker run --rm -v "$PWD/data:/src:ro" -v dnsgeeo-data:/dst busybox cp -r /src/. /dst/`.
+
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
-- `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48)
+- `DNSGEEO_DOWNLOAD_TIMEOUT_S` (default 180) - per-recv socket timeout for the signal lists, PSL and GeoLite2 fetches; an empty or non-numeric value is logged once and falls back to 180
+- `DNSGEEO_DOWNLOAD_TOTAL_S` (default 1800) - wall-clock cap on one download, connect and TLS handshake and response headers and body alike, so a server that trickles bytes (or header bytes, or never completes the handshake) cannot hold a refresh forever (a 40 MB list needs a little under ~23 kB/s to fit, the headers spend part of the budget); a truncated body is never kept
+- `DNSGEEO_PYTHON` - the interpreter `serve_all.sh` and `healthcheck.sh` run the servers and helpers with (default: `python` when present, else `python3`); set it when neither is the right one (a venv on a bare-metal install)
+- `DNSGEEO_HEALTH_PROBE` / `DNSGEEO_HEALTH_GRACE_S` / `DNSGEEO_HEALTH_INTERVAL_S` / `DNSGEEO_HEALTH_RETRIES` (default true / 300 / 30 / 3) - the supervisor's own liveness probe of `/health/deep` (docker's healthcheck hits `/health`); booleans accept 1/true/yes/on and 0/false/no/off, numbers fall back to the default with a warning
+- `DNSGEEO_STOP_GRACE_S` (default 4, so the drain plus the helper wait plus teardown stays under docker's 10 s stop timeout) - how long a `docker stop` lets in-flight requests drain before the API is ended; the composes set it to 20 with a 30 s `stop_grace_period`, both from `.env` (`DNSGEEO_STOP_GRACE_S` and `DNSGEEO_STOP_GRACE_PERIOD`) — raise the two together, about 10 s apart, and outside the compose only with a matching `docker run --stop-timeout`
+- `DNSGEEO_ALLOWED_DNS` - the resolvers a `/resolve` request or the MCP tool may name in `dns` (comma-separated `host:port` or `https://` DoH URLs). Default: 8.8.8.8, 8.8.4.4, 9.9.9.9 and their DoH endpoints; a set value REPLACES that list (include the public ones if callers may still name them). Anything else is refused (400): a caller-supplied resolver is an outbound request from this server, and the API port is unauthenticated
+- `DNSGEEO_DEFAULT_DNS` - the resolver(s) a request that names none is sent to; unset = the `dns=` of the binary's own config file (`~/.config/dnsgeeo/dnsgeeo.conf`, `/usr/local/etc/dnsgeeo.conf`, `/etc/dnsgeeo.conf` — the first that exists, as the binary reads them; `doh=` there is honoured the same way when `DNSGEEO_DOH` is unset), else the binary's built-in 8.8.8.8/8.8.4.4. Upgrade note: a bare-metal install whose config file names a non-public resolver must add it to `DNSGEEO_ALLOWED_DNS`, or every request that names no resolver is refused (500) rather than sent to a resolver the allowlist forbids (public egress a restricted `DNSGEEO_ALLOWED_DNS` alone does not stop — set both). Must itself be on the allowlist, and under DoH (both composes set `DNSGEEO_DOH=true`) it must be an `https://` DoH URL or one of 8.8.8.8/8.8.4.4/9.9.9.9 — the binary can map no other IP to a DoH endpoint and would exit on every run
+- `/resolve` accepts at most 5000 names (more is 413; a list of more than 5000 entries is refused by the schema, 422) / 100000 UTF-8 bytes of names (more is 413) per request — names are read as the binary reads them: each entry split on commas, trimmed, blanks dropped; an entry that is not argv-safe (a leading `-`, a control byte, a space, a `/`) is 400 — the list is a single argument to the binary — and a request body of at most 1 MiB (413 before it is parsed, also for a chunked body; the `-lb` nginx refuses larger bodies too). The MCP port wears the same 1 MiB cap: FastMCP would otherwise buffer and parse the whole JSON-RPC body before any tool guard ran
+- `DNSGEEO_RESOLVE_TIMEOUT_S` (default 120) - wall-clock cap on one dnsgeeo binary run behind `/resolve` (the `-lb` stack's nginx `proxy_read_timeout`, 150 s in `tools/nginx-lb.conf`, must stay above it)
+- `DNSGEEO_GEOIP_TOTAL_TIMEOUT_S` (default 3600, minimum 1) - total budget for one GeoLite2 refresh (both editions plus extraction)
+- `DNSGEEO_HEALTH_WEDGE_GRACE_S` (default 30) - `/health/deep` (what the container's own probe uses) answers 503 only when a resolve has been in flight this long PAST `DNSGEEO_RESOLVE_TIMEOUT_S`; a merely saturated pool is 200
+- `DNSGEEO_IMAGE_DATA_ADOPT` (default false) - for one start, let the image's copy replace a volume file that has no provenance record
+- `DNSGEEO_STARTUP_FORCE_REFRESH` (default false) - re-download every list at container start even when the volume's copies are fresh; forced ONCE per volume per start wave (on the `-lb` stack the replicas that were already waiting while a sibling forced refresh normally; a later restart forces again). A forced run that completed counts for the wave even if it lost lists or its GeoLite2 refresh failed (the siblings' ordinary refresh fetches what is missing, and a MaxMind failure would only repeat); one that was killed does not
+- `DNSGEEO_REFRESH_LOCK_WAIT_S` (default 3600) - how long a replica's queued startup work and its daily refresh wait for another replica's refresh lock per attempt (queued startup work retries until it wins, each expiry logged; a daily refresh that times out is skipped for that day). A replica queued behind a sibling binds its API at once on a restart, but on a FIRST-EVER start with signals on it waits — up to this same value — for the sibling's first signal load to reach Redis, so that it never answers every signal as a clean miss; raising this knob raises that wait too (a redis that cannot be asked is retried for `DNSGEEO_SIGNALS_WAIT_UNREACHABLE_S`, default 60, then the API binds). `0` = never queue: a replica that finds the lock held leaves the startup sweep and refresh to the daily cycle and the image sync and GeoIP seeding to its next start
+- `DNSGEEO_SKIP_DATA_REFRESH` (default false) - never download: the refresh runs OFFLINE at start and each cycle, loading the volume's copies into Redis as they are (curated lists, egress-filtered deployments); a list the volume lacks is reported, not fetched — and counts as a failed source (exit 2), so an offline start on an empty volume is never mistaken for a successful refresh (and `signals:last_refresh`, the replicas' first-load gate, stays unset until every list is present: a `-lb` replica then waits one sibling refresh before binding)
+- `DNSGEEO_DATA_REFRESH_SECONDS` - the daily loop's period in seconds, overriding `DNSGEEO_DATA_REFRESH_HOURS` (tests)
+- `DNSGEEO_IMAGE_DATA_DIR` (default `/app/data-image`) / `DNSGEEO_GEOIP_SEED_DIR` - where the image's copies of the data files and the GeoLite2 seeds live; the data directory itself is `dirname` of `DNSGEEO_LOLFSAAS_DB` (relocate the data by moving that path, the PSL, the whois cache and the afraid list together)
+- `DNSGEEO_REFRESH_LOCK` (default `<data dir>/.refresh.lock`) - the flock every replica takes for any write to the shared volume
+- `DNSGEEO_GEOIP_REFRESH_HOURS` (default 96) / `DNSGEEO_GEOIP_FORCE_DOWNLOAD` - GeoLite2 refresh age (0 or less = always) and a start-time force (1/true/yes/on): applied at container start only, never by the daily cycle, and once per volume per start wave like `DNSGEEO_STARTUP_FORCE_REFRESH`
+- `DNSGEEO_BIN`, `DNSGEEO_API_HOST` / `DNSGEEO_API_PORT`, `DNSGEEO_MCP_HOST` / `DNSGEEO_MCP_PORT` - the resolver binary and the two listeners
+- `DNSGEEO_LOLFSAAS_DB`, `DNSGEEO_PSL_PATH`, `DNSGEEO_WHOIS_CACHE_PATH`, `DNSGEEO_AFRAID_DOMAINS_PATH`, `DNSGEEO_WHOIS_WORKERS` - data file paths (the Dockerfile sets the first two under `/app/data`) and the WHOIS helper pool size
+- `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48). This and `DNSGEEO_WHOIS_WORKERS` must be integers; a non-numeric value is logged and the default used (it used to fail every WHOIS lookup while `/health` stayed green)
 - `DNSGEEO_WHOIS_REFRESH_INTERVAL_S` (default: 60) - Least time between two forced lookups of one domain
 - `DNSGEEO_WHOIS_REFRESH_PER_MINUTE` (default: 10) - Forced lookups a minute, all domains together
 - `DNSGEEO_CITY_DB` / `DNSGEEO_ASN_DB` (override DB paths in container)
@@ -368,15 +422,15 @@ Environment variables:
 Start locally:
 
 ```bash
-python -m tools.api_server
+python3 -m tools.api_server
 ```
 
 Example request:
 
 ```bash
-curl -s http://localhost:8080/resolve \\
-  -H 'content-type: application/json' \\
-  -d '{\"domains\":[\"microsoft.com\"],\"check_malicious\":true,\"whois\":true}'
+curl -s http://localhost:8080/resolve \
+  -H 'content-type: application/json' \
+  -d '{"domains":["microsoft.com"],"check_malicious":true,"whois":true}'
 ```
 
 PSL private list:
@@ -388,9 +442,9 @@ curl -s http://localhost:8080/psl-private-list
 With WHOIS timeout override:
 
 ```bash
-curl -s http://localhost:8080/resolve \\
-  -H 'content-type: application/json' \\
-  -d '{\"domains\":[\"microsoft.com\"],\"check_malicious\":true,\"whois\":true,\"whois_timeout_ms\":20000}'
+curl -s http://localhost:8080/resolve \
+  -H 'content-type: application/json' \
+  -d '{"domains":["microsoft.com"],"check_malicious":true,"whois":true,"whois_timeout_ms":20000}'
 ```
 
 ### MCP Server (fastmcp)
@@ -398,7 +452,7 @@ curl -s http://localhost:8080/resolve \\
 Start locally:
 
 ```bash
-python -m tools.mcp_server
+python3 -m tools.mcp_server
 ```
 
 Start both in one process (API + MCP):
@@ -411,25 +465,22 @@ Tool name:
 - `dnsgeeo_resolve` with the same parameters as `/resolve`
 - `dnsgeeo_psl_private_list` to fetch PSL private suffixes
 
-Example MCP session (HTTP transport on port `9091` when using `docker compose`):
+Example MCP session (HTTP transport on port `9091` when using `docker compose`). The server runs
+streamable HTTP **stateless**: no `mcp-session-id` is issued or required, every request stands
+alone, and the `-lb` stack spreads them across replicas by load (a client that sends a session id
+is accepted; it is simply not needed):
 
 ```bash
-SESSION=$(curl -s -D - -o /dev/null -H 'Accept: application/json, text/event-stream' http://localhost:9091/mcp \\
-  | awk 'tolower($1)==\"mcp-session-id:\"{print $2}' | tr -d '\\r')
-
-curl -N -s -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \\
-  -H \"mcp-session-id: $SESSION\" \\
-  -d '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"0\"}}}' \\
+# initialize (the reply is an SSE `event: message` frame)
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' \
   http://localhost:9091/mcp
-
-curl -N -s -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \\
-  -H \"mcp-session-id: $SESSION\" \\
-  -d '{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/list\"}' \\
-  http://localhost:9091/mcp
-
-curl -N -s -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \\
-  -H \"mcp-session-id: $SESSION\" \\
-  -d '{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"dnsgeeo_resolve\",\"arguments\":{\"domains\":[\"microsoft.com\"],\"check_malicious\":true,\"whois\":true}}}' \\
+# list the tools
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":"2","method":"tools/list"}' http://localhost:9091/mcp
+# call one
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":"3","method":"tools/call","params":{"name":"dnsgeeo_resolve","arguments":{"domains":["example.com"],"whois":true}}}' \
   http://localhost:9091/mcp
 ```
 
@@ -454,7 +505,7 @@ See `examples/dnsgeeo.conf` for a reusable baseline and `examples/mon-colispicku
   mon-colispickup.com
 ```
 
-It also demonstrates enabling automatic GeoLite2 refreshes every 24 hours by setting `maxmind-license-key` and `db-update-hours`. Hosts (from `--list` or positional args) must still be supplied on the CLI so configs can be shared safely.
+It also demonstrates enabling automatic GeoLite2 refreshes every 24 hours by setting `maxmind-license-key` and `db-update-hours`. The REST/MCP servers never run that auto-update (they pass `--db-update-hours 0` and `--output=` on every request: the server's own data refresh owns the databases, and the JSON must reach stdout); a `city-db=`/`asn-db=`/`lolfsaas-db=` line (or the `GEOLITE2_*`/`DNSGEEO_LOLFSAAS_DB` defaults) must name a database the binary can open, or every `/resolve` is refused as a server misconfiguration: the server asks the binary once per file version rather than exiting on every request. Hosts (from `--list` or positional args) must still be supplied on the CLI so configs can be shared safely.
 
 ## Output Format
 

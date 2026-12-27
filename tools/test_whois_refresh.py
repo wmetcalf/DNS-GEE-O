@@ -1,8 +1,10 @@
 """A forced WHOIS/RDAP lookup: what it returns, and how often it reaches a registry.
 
 No registry is contacted: `rdap_lookup` and `whois_lookup` are replaced."""
+import asyncio
 import contextlib
 import datetime as dt
+import inspect
 import io
 import json
 import os
@@ -253,12 +255,25 @@ class NothingInternalTests(Harness):
 
 
 class OptionTests(unittest.TestCase):
-    @patch("tools.server_common.subprocess.check_output", return_value=b"[]")
+    @patch("tools.server_common._run_binary", return_value=b"[]")
     def test_only_a_caller_who_asks_forces_a_lookup(self, run):
         with patch.dict(os.environ, {"DNSGEEO_WHOIS_REFRESH": "1"}):
             for asked, want in ((True, "1"), (None, "0"), (False, "0")):
                 server_common.run_dnsgeeo(["example.com"], whois=True, whois_refresh=asked)
-                self.assertEqual(run.call_args.kwargs["env"]["DNSGEEO_WHOIS_REFRESH"], want)
+                self.assertEqual(run.call_args.args[1]["DNSGEEO_WHOIS_REFRESH"], want)
+
+    @patch("tools.server_common._run_binary", return_value=b"[]")
+    def test_both_servers_pass_the_choice_on(self, run):
+        from tools import api_server, mcp_server
+        tool = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)
+        for asked, want in ((True, "1"), (None, "0")):
+            api_server.resolve(api_server.ResolveRequest(domains=["example.com"], whois_refresh=asked))
+            self.assertEqual(run.call_args.args[1]["DNSGEEO_WHOIS_REFRESH"], want)
+            run.reset_mock()
+            answer = tool(["example.com"], whois_refresh=asked)
+            if inspect.isawaitable(answer):
+                asyncio.run(answer)
+            self.assertEqual(run.call_args.args[1]["DNSGEEO_WHOIS_REFRESH"], want)
 
 
 if __name__ == "__main__":
