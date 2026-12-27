@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -758,7 +759,8 @@ class Round36Tests(unittest.TestCase):
         # python3-only PATH while serve_all.sh ran fine on python3. Run it under a PATH that offers only a stub python3
         with tempfile.TemporaryDirectory() as d:
             stub = os.path.join(d, "python3"); open(stub, "w").write("#!/bin/sh\nprintf 'ARGV:%s\\n' \"$*\" > \"$STUB_OUT\"\n"); os.chmod(stub, 0o755)
-            out = os.path.join(d, "out"); env = {"PATH": d + ":/usr/bin:/bin", "STUB_OUT": out, "DNSGEEO_API_PORT": "18080"}
+            for tool in ("sh", "dirname"): os.symlink(shutil.which(tool), os.path.join(d, tool))   # nothing else: many hosts have a /usr/bin/python
+            out = os.path.join(d, "out"); env = {"PATH": d, "STUB_OUT": out, "DNSGEEO_API_PORT": "18080"}
             r = subprocess.run(["sh", os.path.join(os.path.dirname(__file__), "healthcheck.sh")], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("/health", open(out).read())   # the stub interpreter was the one invoked, with the probe
