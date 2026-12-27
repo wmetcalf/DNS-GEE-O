@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -57,6 +58,8 @@ func ResolveDoHURL(server string) (string, error) {
 // DoHTransport sends DNS queries over HTTPS using RFC 8484 wire format.
 type DoHTransport struct {
 	Client *http.Client
+	// known holds a client per dohServerMap entry, dialing that address.
+	known map[string]*http.Client
 }
 
 func (t *DoHTransport) Exchange(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
@@ -77,7 +80,10 @@ func (t *DoHTransport) Exchange(ctx context.Context, msg *dns.Msg, server string
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
-	client := t.Client
+	client := t.known[server]
+	if client == nil {
+		client = t.Client
+	}
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -105,11 +111,40 @@ func (t *DoHTransport) Exchange(ctx context.Context, msg *dns.Msg, server string
 	return response, nil
 }
 
-// NewDoHTransport creates a DoHTransport with a shared HTTP client.
+const dohClientTimeout = 10 * time.Second
+
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// NewDoHTransport creates a DoHTransport with shared HTTP clients.
 func NewDoHTransport() *DoHTransport {
-	return &DoHTransport{
-		Client: &http.Client{
-			Timeout: 10 * time.Second,
-		},
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return newDoHTransport(d.DialContext)
+}
+
+// newDoHTransport gives every known server a client that connects to the server's own
+// address. The default pair shares the name dns.google: by name, both would be one
+// connection behind one system DNS lookup, and a single lost packet of that lookup stalls it
+// for longer than the default timeout. TLS still verifies the name.
+func newDoHTransport(dial dialFunc) *DoHTransport {
+	t := &DoHTransport{
+		Client: &http.Client{Timeout: dohClientTimeout},
+		known:  map[string]*http.Client{},
 	}
+	for server, url := range dohServerMap {
+		ip, _, _ := net.SplitHostPort(server)
+		name := strings.TrimSuffix(strings.TrimPrefix(url, "https://"), "/dns-query") + ":443"
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr != name { // a proxy
+				return dial(ctx, network, addr)
+			}
+			conn, err := dial(ctx, network, net.JoinHostPort(ip, "443"))
+			if err != nil && ctx.Err() == nil { // no IPv4 route: the name may have another address
+				return dial(ctx, network, addr)
+			}
+			return conn, err
+		}
+		t.known[server] = &http.Client{Transport: transport, Timeout: dohClientTimeout}
+	}
+	return t
 }

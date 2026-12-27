@@ -33,10 +33,10 @@ print('=' * 70)
 
 for result in data:
     domain = result['domain']
-    is_malicious = result.get('malicious', False)
+    is_malicious = result.get('malicious')  # missing: the check got no verdict
     resolved = result['resolved']
 
-    threat_level = '🔴 MALICIOUS' if is_malicious else '🟢 CLEAN'
+    threat_level = {True: '🔴 MALICIOUS', False: '🟢 CLEAN'}.get(is_malicious, 'NOT CHECKED')
 
     print(f'\nDomain: {domain}')
     print(f'Status: {threat_level}')
@@ -100,7 +100,7 @@ asn_domains = defaultdict(list)
 
 for result in data:
     domain = result['domain']
-    is_malicious = result.get('malicious', False)
+    is_malicious = result.get('malicious')
 
     if result['resolved'] and result.get('ips'):
         for ip_data in result['ips']:
@@ -118,7 +118,7 @@ print('=' * 70)
 for (asn_num, asn_org), domains in asn_domains.items():
     print(f'\nAS{asn_num}: {asn_org}')
     for d in domains:
-        status = '⚠️' if d['malicious'] else '✓'
+        status = {True: '⚠️', False: '✓'}.get(d['malicious'], '?')
         print(f'  {status} {d[\"domain\"]} -> {d[\"ip\"]}')
 "
 
@@ -139,7 +139,7 @@ with open('/tmp/security-report.csv', 'w', newline='') as f:
 
     for result in data:
         domain = result['domain']
-        is_malicious = 'Yes' if result.get('malicious') else 'No'
+        is_malicious = {True: 'Yes', False: 'No'}.get(result.get('malicious'), 'Unknown')
 
         if result['resolved'] and result.get('ips'):
             for ip_data in result['ips']:
