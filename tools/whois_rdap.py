@@ -7,6 +7,8 @@ import os
 import re
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -782,8 +784,52 @@ def cache_entry_is_fresh(entry, ttl_hours):
     return now - parsed <= dt.timedelta(hours=ttl_hours)
 
 
+def refresh_refused(root, redis_client, cache_path):
+    """Why `root` may not be looked up again now although an answer is saved, or "".
+
+    Two limits, shared by every process on the same Redis (or cache file): one forced lookup
+    per domain per DNSGEEO_WHOIS_REFRESH_INTERVAL_S, and DNSGEEO_WHOIS_REFRESH_PER_MINUTE
+    over all domains. A limit that cannot be checked refuses. The reason goes to the caller,
+    so it never names the server's own hosts or paths."""
+    try:
+        interval = int(os.getenv("DNSGEEO_WHOIS_REFRESH_INTERVAL_S") or 60)
+        per_minute = int(os.getenv("DNSGEEO_WHOIS_REFRESH_PER_MINUTE") or 10)
+        too_soon = f"refresh limit: one forced lookup of a domain every {interval} s"
+        too_many = f"refresh limit: {per_minute} forced lookups a minute"
+        now = time.time()
+        if redis_client is not None:
+            mark = f"dnsgeeo:whois:refresh:{root}"
+            if interval > 0 and not redis_client.set(mark, "1", nx=True, ex=interval):
+                return too_soon
+            total = f"dnsgeeo:whois:refreshes:{int(now // 60)}"
+            count = redis_client.incr(total)
+            redis_client.expire(total, 120)
+            if count > per_minute:
+                redis_client.delete(mark)
+                return too_many
+            return ""
+        import fcntl
+        with open(cache_path + ".refreshes", "a+", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.seek(0)
+            recent = [(d, t) for d, t in json.loads(handle.read() or "[]")
+                      if now - t < max(interval, 60)]
+            if any(d == root and now - t < interval for d, t in recent):
+                return too_soon
+            if sum(now - t < 60 for _, t in recent) >= per_minute:
+                return too_many
+            handle.seek(0)
+            handle.truncate()
+            json.dump(recent + [(root, now)], handle)
+        return ""
+    except Exception:
+        return "refresh limit could not be checked"
+
+
 def main():
     args = parse_args()
+    started = time.monotonic()
+    refresh = os.getenv("DNSGEEO_WHOIS_REFRESH") == "1"
     if args.psl_private_list:
         _, owners = load_psl_private_rules()
         entries = []
@@ -822,8 +868,11 @@ def main():
         except ImportError as exc:
             print("error: redis module not installed", file=sys.stderr)
             return 2
+        # A stalled Redis must not use up the time a refresh has to give the saved answer in.
+        wait = max(0.1, min(2.0, args.timeout / 4)) if refresh else None
         try:
-            redis_client = redis.Redis.from_url(redis_url)
+            redis_client = redis.Redis.from_url(
+                redis_url, **({"socket_timeout": wait, "socket_connect_timeout": wait} if refresh else {}))
         except ValueError:   # its text quotes the part it could not read, which may be the password
             print("error: DNSGEEO_WHOIS_REDIS_URL is not a valid redis URL (a password's special characters "
                   "must be percent-encoded)", file=sys.stderr)
@@ -868,9 +917,52 @@ def main():
         if cached is None and cache:
             cached = cache.get(root)
 
-        if cached and cache_entry_is_fresh(cached, ttl_hours):
-            return root, cached.get("data", {}), True, None
+        fresh = bool(cached) and cache_entry_is_fresh(cached, ttl_hours)
+        if fresh or (cached and refresh):
+            saved = dict(cached.get("data", {}), whois_fetched_at=cached.get("fetched_at"))
+            if not refresh:
+                return root, saved, True, None
+            return _refresh_root(root, saved, fresh)
+        return _refresh_root(root, None, False) if refresh else _query_root(root)
 
+    def _refresh_root(root, saved, fresh):
+        """Look `root` up although an answer is saved. When that is refused, fails or takes
+        too long, the answer is the saved one, dated, with the reason beside it. A root with
+        nothing `saved` keeps the same time, or it would cost the others theirs."""
+        # The caller kills this process at --timeout, and the saved answer would be lost with it.
+        deadline = started + max(args.timeout * 0.75, args.timeout - 3)
+        why = "no answer in time" if time.monotonic() >= deadline else ""
+        if not why:
+            done = []
+
+            def ask():
+                try:
+                    no = refresh_refused(root, redis_client, cache_path) if fresh else ""
+                    if no:
+                        done.append((root, {"whois_error": no}, False, None))
+                    elif time.monotonic() < deadline:
+                        done.append(_query_root(root, saved))
+                except Exception:
+                    # Not a registry's own answer (`_query_root` reports those): its text may
+                    # name this server's hosts or paths, and this goes to the caller.
+                    done.append((root, {"domain": root, "whois_error": "the lookup failed"}, False, None))
+
+            thread = threading.Thread(target=ask, daemon=True)
+            thread.start()
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if done:
+                entry = done[0][1]
+                why = entry.get("whois_error") or entry.get("rdap_error") or ""
+                if not why or saved is None:
+                    return done[0]
+            else:
+                why = "no answer in time"
+        if saved is None:
+            return root, {"domain": root, "whois_error": why}, False, None
+        saved["whois_refresh_error"] = " ".join(why.split())[:300]
+        return root, saved, True, None
+
+    def _query_root(root, saved=None):
         entry = {"domain": root}
         created = None
         created_source = None
@@ -941,11 +1033,17 @@ def main():
                 age_days = int((now_utc - created_utc).total_seconds() / 86400)
                 entry["age_days"] = age_days
 
+        if saved and saved.get("created_at") and created is None and not entry.get("whois_error"):
+            entry["whois_error"] = "the answer had no registration data"
+        fetched_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        if "rdap_url" in entry or "whois_created_at" in entry:
+            entry["whois_fetched_at"] = fetched_at
+
         cache_payload = None
         if not args.no_cache and root:
             if not entry.get("whois_error") and not entry.get("rdap_error"):
                 cache_payload = {
-                    "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "fetched_at": fetched_at,
                     "data": entry,
                 }
                 if redis_client is not None:

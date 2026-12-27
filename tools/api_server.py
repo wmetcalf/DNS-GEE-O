@@ -69,6 +69,7 @@ class ResolveRequest(BaseModel):
     asn_db: Optional[str] = None
     whois: Optional[bool] = None
     whois_timeout_ms: Optional[int] = None
+    whois_refresh: Optional[bool] = None
     doh: Optional[bool] = None
     signals: Optional[bool] = None
 
@@ -158,7 +159,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
             # per request; and a default the server's setting could not use IS usable under a doh the caller chose (an https:// default with doh=true)
             raise HTTPException(status_code=400, detail=f"doh={str(req.doh).lower()} cannot be used with the server's default resolver: turn it {'off' if req.doh else 'on'} or name an allowed resolver in dns") from exc
     try:
-        results = run_dnsgeeo(domains=domains, **opts)
+        results = run_dnsgeeo(domains=domains, whois_refresh=req.whois_refresh, **opts)
     except ResolveTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except Exception as exc:

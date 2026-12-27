@@ -99,6 +99,7 @@ def dnsgeeo_resolve(
     asn_db: Optional[str] = None,
     whois: Optional[bool] = None,
     whois_timeout_ms: Optional[int] = None,
+    whois_refresh: Optional[bool] = None,
     doh: Optional[bool] = None,
     signals: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -127,6 +128,9 @@ def dnsgeeo_resolve(
         asn_db: not settable per call (server-configured via DNSGEEO_ASN_DB; a value is rejected)
         whois: Enable WHOIS/RDAP lookup (default: the binary's default, true; DNSGEEO_WHOIS_TOOL/DNSGEEO_WHOIS_PYTHON are honoured either way)
         whois_timeout_ms: WHOIS timeout in milliseconds (default: the binary's default, 20000)
+        whois_refresh: Look WHOIS/RDAP up again although an answer is saved (default: false).
+            Limited; whois_fetched_at dates the answer, and whois_refresh_error says why
+            it is still the saved one
         doh: Use DNS over HTTPS for all queries (default: DNSGEEO_DOH when set, else the binary's own default)
         signals: Enable Redis-backed domain signal lookups (default: DNSGEEO_SIGNALS when set, else the binary's own default)
 
@@ -171,7 +175,7 @@ def dnsgeeo_resolve(
             # the CALLER's doh against the server default: the caller's error, named to the caller (the resolver itself is not)
             raise ValueError(f"doh={str(doh).lower()} cannot be used with the server's default resolver: turn it {'off' if doh else 'on'} or name an allowed resolver in dns") from None
     try:
-        results = run_dnsgeeo(domains=domains, **opts)
+        results = run_dnsgeeo(domains=domains, whois_refresh=whois_refresh, **opts)
     except ResolveTimeout as exc:   # the cap and its remedies are the caller's to read, as the REST 504 gives them
         raise ValueError(str(exc)) from None
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
