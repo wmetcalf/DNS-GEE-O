@@ -1,3 +1,4 @@
+import json
 import pathlib
 import sys
 import unittest
@@ -251,7 +252,7 @@ class RequestSurfaceTests(unittest.TestCase):
         with self.assertNoLogs("fastmcp.tools.tool_manager", level="DEBUG"), self.assertRaises(Exception):
             asyncio.run(call("dnsgeeo_resolve", {"domains": "not-a-list"}))   # fastmcp's own argument validation: the caller's too
         from unittest.mock import patch
-        with patch.object(mcp_server, "normalize_domains", side_effect=TypeError("a bug")), self.assertLogs("fastmcp.tools.tool_manager", level="ERROR") as logs, self.assertRaises(Exception):
+        with patch.object(mcp_server, "accept_batch", side_effect=TypeError("a bug")), self.assertLogs("fastmcp.tools.tool_manager", level="ERROR") as logs, self.assertRaises(Exception):
             asyncio.run(call("dnsgeeo_resolve", {"domains": ["example.com"]}))   # a server-side defect (not the tool's own ValueError vocabulary) keeps its traceback
         self.assertTrue(any(r.exc_info for r in logs.records))
 
@@ -1002,18 +1003,18 @@ class Round36Tests(unittest.TestCase):
                 args = rb.call_args.args[0]; self.assertEqual(args[args.index("--dns") + 1], "9.9.9.9:53")   # the default, not ","
 
     def test_domains_are_validated_as_the_binary_splits_them(self):
-        nd = server_common.normalize_domains
+        nd = lambda d: server_common.accept_batch(d)[0]
         self.assertEqual(nd(["a.com,b.com", " c.com "]), ["a.com", "b.com", "c.com"])
         for empty in ([","], [",,"], [" , "], ["", ","]):
             with self.assertRaises(server_common.EmptyBatch):
                 nd(empty)
-        for bad in (["-evil.com"], ["a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"], ["\u202emoc.live"], ["a\u200bb.com"], ["a\u2028b.com"], ["go\u200cogle.com"], ["\u200cab.com"], ["goo\u200c.com"], ["\u200cग.example"], ["\u200c"]):   # a joiner after an ASCII letter, leading, trailing after ASCII, leading before a non-ASCII letter, alone (never a 500)   # a bidi override, a zero-width space, a line separator: reflected verbatim by the binary   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
+        for bad in (["-evil.com"], ["-a.com,-b"], ["a\x00.com"], ["a b.com"], ["a/b.com"], ["a\tb.com"], ["\ud800a.com"], ["a\x7f.com"], ["\u202emoc.live"], ["a\u200bb.com"], ["a\u2028b.com"], ["go\u200cogle.com"], ["\u200cab.com"], ["goo\u200c.com"], ["\u200cग.example"], ["\u200c"]):   # a joiner after an ASCII letter, leading, trailing after ASCII, leading before a non-ASCII letter, alone (never a 500)   # a bidi override, a zero-width space, a line separator: reflected verbatim by the binary   # argv-safety, not hostname grammar: IDN and odd labels pass, the WHOIS helper answers those by name
             with self.assertRaises(server_common.BadDomain):
                 nd(bad)
         for ok in (["क्\u200d.example"], ["नामे\u200cई.duckdns.org"], ["क्\u200dष.example"], ["क्\u200dx.com"]):   # a virama before the joiner (RFC 5892 A.1/A.2): label-final or before an ASCII letter alike (idna admits 192 such shapes); the helper rules on the full context
             self.assertEqual(nd(ok), ok)
         with self.assertRaises(ValueError):   # 5000 NAMES, not 5000 entries: one entry of 6000 names is over
-            server_common.check_batch(nd([",".join(f"d{i}.com" for i in range(6000))]))
+            nd([",".join(f"d{i}.com" for i in range(6000))])
         c = self._client()
         with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
             self.assertEqual(c.post("/resolve", json={"domains": [","]}).status_code, 400)
@@ -1024,6 +1025,43 @@ class Round36Tests(unittest.TestCase):
             rb.assert_not_called()
             self.assertEqual(c.post("/resolve", json={"domains": ["a.com, b.com"]}).status_code, 200)
             args = rb.call_args.args[0]; self.assertEqual(args[args.index("--list") + 1], "a.com,b.com")
+
+    def test_one_odd_name_does_not_cost_the_batch_its_answers(self):
+        """A sandbox's batch holds names malware chose: the good ones are answered, the odd ones are named."""
+        rows = b'[{"domain": "a.com", "resolved": true}, {"domain": "1.1.1.1", "resolved": true}]'
+        odd = {"bad name.com": "bad name.com", "evil.com/path": "evil.com/path", "http://evil.com/x": "http://evil.com/x",
+               "-evil.com": "-evil.com", "a\x01b.com": "a\\x01b.com", "\u202emoc.live": "\\u202emoc.live", "\ud800a.com": "\\ud800a.com"}
+        c = self._client()
+        for sent, shown in odd.items():
+            with self.subTest(sent=sent), patch("tools.server_common._run_binary", return_value=rows) as rb:
+                r = c.post("/resolve", content=json.dumps({"domains": ["a.com", sent, "1.1.1.1"]}), headers={"content-type": "application/json"})
+                self.assertEqual(r.status_code, 200, r.text)
+                args = rb.call_args.args[0]
+                self.assertEqual(args[args.index("--list") + 1], "a.com,1.1.1.1")   # the odd name never reaches the binary
+                self.assertEqual(r.json()["results"], json.loads(rows) + [{"domain": shown, "resolved": False, "error": "not a domain name"}])
+
+    def test_odd_names_count_against_the_batch_bounds(self):
+        c = self._client()
+        with patch("tools.server_common._run_binary", return_value=b"[]") as rb:
+            self.assertEqual(c.post("/resolve", json={"domains": ["a.com"] + ["b c"] * server_common.MAX_DOMAINS}).status_code, 422)
+            self.assertEqual(c.post("/resolve", json={"domains": ["a.com," + "b c," * server_common.MAX_DOMAINS]}).status_code, 413)
+            self.assertEqual(c.post("/resolve", json={"domains": ["a.com", "b " * server_common.MAX_DOMAINS_BYTES]}).status_code, 413)
+            rb.assert_not_called()
+
+    def test_odd_names_are_counted_as_they_were_sent(self):
+        """The bound is on what the caller sent, not on the longer escaped spelling in the answer."""
+        for odd in ("\x01" * (server_common.MAX_DOMAINS_BYTES // 3), "\ud800" * 10):
+            self.assertEqual(server_common.accept_batch(["a.com", odd]), (["a.com"], [odd]))
+
+    def test_mcp_one_odd_name_does_not_cost_the_batch_its_answers(self):
+        try:
+            from tools import mcp_server
+        except ImportError:
+            self.skipTest("fastmcp not installed")
+        with patch.object(mcp_server, "run_dnsgeeo", return_value=[{"domain": "a.com", "resolved": True}]) as run:
+            out = getattr(mcp_server.dnsgeeo_resolve, "fn", mcp_server.dnsgeeo_resolve)(["a.com", "b c.com"])
+        self.assertEqual(run.call_args.kwargs["domains"], ["a.com"])
+        self.assertEqual(out["results"][1], {"domain": "b c.com", "resolved": False, "error": "not a domain name"})
 
     def test_blank_domains_are_the_callers_error(self):
         for bad in ([""], ["  "], ["", ""]):
