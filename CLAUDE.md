@@ -133,7 +133,7 @@ JSON array of `HostResult` objects:
 
 - `--list` - Comma-separated list of hosts/IPs
 - `--dns` - Custom DNS servers (default: `1.1.1.1:53,8.8.8.8:53`)
-- `--timeout-ms` - Per-host timeout in milliseconds (default: 2000)
+- `--timeout-ms` - Per-host lookup timeout in milliseconds, retry included (default: 2000)
 - `--parallel` - Max concurrent lookups (default: 64)
 - `--prefer-ipv6` - Include AAAA records (default: true)
 - `--city-db` - Path to GeoLite2-City.mmdb

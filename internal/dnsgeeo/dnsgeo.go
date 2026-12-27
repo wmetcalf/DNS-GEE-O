@@ -94,9 +94,12 @@ func NewRRResolver(servers []string) *RRResolver {
 	return &RRResolver{servers: servers}
 }
 
+func (r *RRResolver) nextIndex() int {
+	return int(atomic.AddUint32(&r.rr, 1)-1) % len(r.servers)
+}
+
 func (r *RRResolver) nextServer() string {
-	idx := int(atomic.AddUint32(&r.rr, 1)-1) % len(r.servers)
-	return r.servers[idx]
+	return r.servers[r.nextIndex()]
 }
 
 func (r *RRResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, string, error) {
@@ -132,8 +135,63 @@ func (r *RRResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAdd
 
 const maxCNAMEHops = 10
 
+// exchange asks servers[idx] and, when that fails or has not answered after half of the time
+// left, one more server: the next configured one. The first try keeps running beside the
+// second, so a slow answer is not lost and the caller's deadline covers both. Any DNS answer
+// is final, whatever its rcode. It returns the index of the server that answered.
+func (r *RRResolver) exchange(ctx context.Context, msg *dns.Msg, idx int) (*dns.Msg, int, error) {
+	type reply struct {
+		msg *dns.Msg
+		idx int
+		err error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // ends the try that was not needed
+	replies := make(chan reply, 2)
+	ask := func(i int) {
+		q := msg.Copy()
+		go func() {
+			m, err := r.Transport.Exchange(ctx, q, r.servers[i])
+			replies <- reply{m, i, err}
+		}()
+	}
+
+	ask(idx)
+	var half <-chan time.Time // never fires without a deadline
+	if deadline, ok := ctx.Deadline(); ok {
+		t := time.NewTimer(time.Until(deadline) / 2)
+		defer t.Stop()
+		half = t.C
+	}
+	next := (idx + 1) % len(r.servers)
+	for pending, retried := 1, false; ; {
+		select {
+		case <-half:
+			half = nil
+			if !retried {
+				retried = true
+				pending++
+				ask(next)
+			}
+		case got := <-replies:
+			pending--
+			if got.err == nil {
+				return got.msg, got.idx, nil
+			}
+			if !retried && ctx.Err() == nil {
+				retried = true
+				pending++
+				ask(next)
+			} else if pending == 0 {
+				return nil, got.idx, got.err
+			}
+		}
+	}
+}
+
 func (r *RRResolver) lookupDoH(ctx context.Context, host string) ([]net.IPAddr, string, error) {
-	server := r.nextServer()
+	idx := r.nextIndex()
+	server := r.servers[idx]
 	var ips []net.IPAddr
 	qname := dns.Fqdn(host)
 
@@ -147,7 +205,8 @@ func (r *RRResolver) lookupDoH(ctx context.Context, host string) ([]net.IPAddr, 
 		msgA.SetQuestion(qname, dns.TypeA)
 		msgA.RecursionDesired = true
 
-		respA, err := r.Transport.Exchange(ctx, msgA, server)
+		respA, idxA, err := r.exchange(ctx, msgA, idx)
+		idx, server = idxA, r.servers[idxA] // stay with the one that answers
 		if err != nil {
 			return nil, server, err
 		}
@@ -183,8 +242,14 @@ func (r *RRResolver) lookupDoH(ctx context.Context, host string) ([]net.IPAddr, 
 			msgAAAA.SetQuestion(qname, dns.TypeAAAA)
 			msgAAAA.RecursionDesired = true
 
-			respAAAA, err := r.Transport.Exchange(ctx, msgAAAA, server)
+			respAAAA, idxAAAA, err := r.exchange(ctx, msgAAAA, idx)
+			if err != nil && len(ips) == 0 && foundCNAME == "" {
+				return nil, server, err // unanswered is not "no records"
+			}
 			if err == nil {
+				if len(ips) == 0 {
+					idx, server = idxAAAA, r.servers[idxAAAA]
+				}
 				for _, rr := range respAAAA.Answer {
 					switch v := rr.(type) {
 					case *dns.AAAA:
@@ -214,10 +279,15 @@ func (r *RRResolver) lookupDoH(ctx context.Context, host string) ([]net.IPAddr, 
 	}
 
 	if len(ips) == 0 {
-		return nil, server, fmt.Errorf("no A/AAAA records found for %s (after CNAME following)", host)
+		return nil, server, noRecordsError(host)
 	}
 	return ips, server, nil
 }
+
+// noRecordsError is an answer without an address, its CNAMEs followed.
+type noRecordsError string
+
+func (e noRecordsError) Error() string { return "no A/AAAA records found for " + string(e) }
 
 func ParseServers(csv string) []string {
 	if strings.TrimSpace(csv) == "" {
@@ -242,11 +312,17 @@ func classifyLookupError(err error) string {
 	if err == nil {
 		return ""
 	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
 		return "timeout"
+	}
+	if errors.As(err, new(noRecordsError)) {
+		return "no_records" // before the text below: the name may hold any word
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "connection refused"):
+		return "lookup_failed" // nobody answered; "refused" is a DNS answer
 	case strings.Contains(msg, "no such host"):
 		return "nxdomain"
 	case strings.Contains(msg, "server misbehaving"):
@@ -301,7 +377,8 @@ func OpenDBs(cfg *Config) (city *geoip2.Reader, asn *geoip2.Reader, err error) {
 // Quad9 (9.9.9.9) blocks malicious domains by returning NXDOMAIN with RA flag set to 0.
 // NOTE: This check runs regardless of primary DNS resolution status, as Quad9 may have
 // different results (blocked domains vs genuinely non-existent domains).
-func CheckMaliciousDomain(ctx context.Context, domain string, timeout time.Duration, transport DNSTransport) bool {
+// An error means the check gave no verdict, not that the domain is clean.
+func CheckMaliciousDomain(ctx context.Context, domain string, timeout time.Duration, transport DNSTransport) (bool, error) {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
@@ -323,14 +400,16 @@ func CheckMaliciousDomain(ctx context.Context, domain string, timeout time.Durat
 	}
 
 	if err != nil {
-		return false
+		return false, err
 	}
 
-	if response.Rcode == dns.RcodeNameError && !response.RecursionAvailable {
-		return true
+	switch response.Rcode {
+	case dns.RcodeNameError:
+		return !response.RecursionAvailable, nil
+	case dns.RcodeSuccess:
+		return false, nil
 	}
-
-	return false
+	return false, fmt.Errorf("quad9 answered %s", dns.RcodeToString[response.Rcode])
 }
 
 // -------------- Core logic -------------
@@ -417,8 +496,10 @@ func ResolveAndEnrichBatch(ctx context.Context, r *RRResolver, inputs []string, 
 			// This is important because Quad9 may block malicious domains that our DNS can't resolve
 			var maliciousPtr *bool
 			if cfg.CheckMalicious {
-				isMalicious := CheckMaliciousDomain(ctx, host, timeout, transport)
-				maliciousPtr = &isMalicious
+				// Left out when the check failed: "false" would read as clean.
+				if isMalicious, err := CheckMaliciousDomain(ctx, host, timeout, transport); err == nil {
+					maliciousPtr = &isMalicious
+				}
 			}
 
 			uniq := unique(addrs, cfg.PreferIPv6)

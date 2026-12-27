@@ -102,9 +102,9 @@ Each result is a JSON object with a stable shape for LLM parsing. Example (field
 ```
 
 Notes:
-- Booleans are always present.
+- Booleans are always present, except `malicious`: it is left out when the check is off or got no verdict (a timeout, an error answer). Missing does not mean clean.
 - Arrays default to `[]` when unknown.
-- `error` values are normalized: `nxdomain`, `timeout`, `servfail`, `refused`, `no_records`, `lookup_failed`.
+- `error` values are normalized: `nxdomain`, `timeout`, `servfail`, `refused`, `no_records`, `lookup_failed`. `refused` is a DNS answer; a server that cannot be reached is `lookup_failed`.
 
 ### Basic DNS Resolution
 
@@ -192,6 +192,8 @@ Encrypt all DNS traffic using RFC 8484 wire-format DoH:
 ```
 
 Known server mappings: `8.8.8.8`/`8.8.4.4` → `dns.google`, `9.9.9.9` → `dns.quad9.net` (malicious checks only). Unknown IPs with `--doh` require an `https://` URL in `--dns`.
+
+A server that fails is followed at once by the next one in `--dns`, and one that has not answered after half of the time left is asked alongside it; the first DNS answer counts. This happens once per query and stays within `--timeout-ms`. A DNS answer (`nxdomain`, `servfail`, `refused`, no records) is never asked again. The known servers are first dialed at their own address (not through a proxy), so the default pair does not depend on one connection or on a system DNS lookup of `dns.google`.
 
 Environment variable: `DNSGEEO_DOH=true`
 
@@ -296,7 +298,7 @@ Data refreshes every 24 hours by default (`DNSGEEO_DATA_REFRESH_HOURS`). Atomic 
 |------|------|---------|-------------|
 | `--list` | string | | Comma-separated list of hostnames or IPs |
 | `--dns` | string | `8.8.8.8:53,8.8.4.4:53` | Comma-separated DNS servers (host:port) |
-| `--timeout-ms` | int | `2000` | Per-host lookup timeout in milliseconds |
+| `--timeout-ms` | int | `2000` | Per-host lookup timeout in milliseconds, retry included; the malicious check has the same limit again |
 | `--parallel` | int | `64` | Max concurrent lookups |
 | `--prefer-ipv6` | bool | `true` | Also query AAAA (IPv6) addresses |
 | `--city-db` | string | `$GEOLITE2_CITY_DB` | Path to GeoLite2-City.mmdb |
@@ -659,6 +661,7 @@ tools/server_common.py           # Shared Go binary invocation
 - Uses Quad9's threat intelligence DNS (9.9.9.9)
 - Detects blocked domains via NXDOMAIN with RA flag = 0
 - Checks **all domains** regardless of primary DNS resolution status (important for detecting malicious domains that may be blocked or unreachable)
+- A check that failed gives no verdict: `malicious` is left out
 - Uses `miekg/dns` library for proper DNS message parsing
 - Works identically over both UDP and DoH (wire-format preserves all flags)
 

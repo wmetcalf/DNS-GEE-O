@@ -120,7 +120,7 @@ def dnsgeeo_resolve(
     Args:
         domains: List of domain names or IP addresses to resolve
         dns: Comma-separated DNS servers (default: the server's DNSGEEO_DEFAULT_DNS, else the resolver the server's own config file names, else "8.8.8.8:53,8.8.4.4:53"); only resolvers on the server's allowlist are accepted — 8.8.8.8, 8.8.4.4, 9.9.9.9 and their DoH endpoints, or exactly what DNSGEEO_ALLOWED_DNS lists in their place
-        timeout_ms: Per-host timeout in milliseconds (default: 2000)
+        timeout_ms: Per-host lookup timeout in milliseconds, retry included (default: 2000)
         parallel: Max concurrent lookups (default: 64)
         prefer_ipv6: Include AAAA records (default: true)
         check_malicious: Check against Quad9 threat intel (default: the binary's default, true)

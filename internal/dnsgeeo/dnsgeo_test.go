@@ -28,8 +28,8 @@ func TestCheckMaliciousDomainWithTransport_Blocked(t *testing.T) {
 
 	transport := &mockTransport{response: resp}
 
-	result := CheckMaliciousDomain(context.Background(), "evil.example.com", 2*time.Second, transport)
-	if !result {
+	result, err := CheckMaliciousDomain(context.Background(), "evil.example.com", 2*time.Second, transport)
+	if err != nil || !result {
 		t.Error("expected malicious=true for blocked response")
 	}
 }
@@ -42,8 +42,8 @@ func TestCheckMaliciousDomainWithTransport_NotBlocked(t *testing.T) {
 
 	transport := &mockTransport{response: resp}
 
-	result := CheckMaliciousDomain(context.Background(), "safe.example.com", 2*time.Second, transport)
-	if result {
+	result, err := CheckMaliciousDomain(context.Background(), "safe.example.com", 2*time.Second, transport)
+	if err != nil || result {
 		t.Error("expected malicious=false for safe response")
 	}
 }
@@ -57,8 +57,8 @@ func TestCheckMaliciousDomainWithTransport_NXDOMAINWithRA(t *testing.T) {
 
 	transport := &mockTransport{response: resp}
 
-	result := CheckMaliciousDomain(context.Background(), "nonexistent.example.com", 2*time.Second, transport)
-	if result {
+	result, err := CheckMaliciousDomain(context.Background(), "nonexistent.example.com", 2*time.Second, transport)
+	if err != nil || result {
 		t.Error("expected malicious=false for normal NXDOMAIN with RA=true")
 	}
 }
@@ -66,9 +66,9 @@ func TestCheckMaliciousDomainWithTransport_NXDOMAINWithRA(t *testing.T) {
 func TestCheckMaliciousDomainWithTransport_Error(t *testing.T) {
 	transport := &mockTransport{err: fmt.Errorf("network error")}
 
-	result := CheckMaliciousDomain(context.Background(), "test.example.com", 2*time.Second, transport)
-	if result {
-		t.Error("expected malicious=false when transport returns error")
+	result, err := CheckMaliciousDomain(context.Background(), "test.example.com", 2*time.Second, transport)
+	if err == nil || result {
+		t.Error("expected an error when transport returns one")
 	}
 }
 
