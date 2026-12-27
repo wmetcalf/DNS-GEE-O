@@ -24,6 +24,7 @@ def dnsgeeo_resolve(
     asn_db: Optional[str] = None,
     whois: Optional[bool] = None,
     whois_timeout_ms: Optional[int] = None,
+    whois_refresh: Optional[bool] = None,
     doh: Optional[bool] = None,
     signals: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -52,6 +53,9 @@ def dnsgeeo_resolve(
         asn_db: Path to GeoLite2-ASN.mmdb (optional)
         whois: Enable WHOIS/RDAP lookup (default: false)
         whois_timeout_ms: WHOIS timeout in milliseconds (default: 3000)
+        whois_refresh: Look WHOIS/RDAP up again although an answer is saved (default: false).
+            Limited; whois_fetched_at dates the answer, and whois_refresh_error says why
+            it is still the saved one
         doh: Use DNS over HTTPS for all queries (default: false, or DNSGEEO_DOH env var)
         signals: Enable Redis-backed domain signal lookups (default: false, or DNSGEEO_SIGNALS env var)
 
@@ -69,6 +73,7 @@ def dnsgeeo_resolve(
         asn_db=asn_db,
         whois=whois,
         whois_timeout_ms=whois_timeout_ms,
+        whois_refresh=whois_refresh,
         doh=doh,
         signals=signals,
     )

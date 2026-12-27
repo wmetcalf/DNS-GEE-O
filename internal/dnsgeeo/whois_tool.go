@@ -46,6 +46,8 @@ type WhoisToolInfo struct {
 	WhoisError                 string      `json:"whois_error,omitempty"`
 	RDAPError                  string      `json:"rdap_error,omitempty"`
 	CacheHit                   bool        `json:"cache_hit,omitempty"`
+	WhoisFetchedAt             string      `json:"whois_fetched_at,omitempty"`
+	WhoisRefreshError          string      `json:"whois_refresh_error,omitempty"`
 }
 
 type RDAPEvent struct {
@@ -164,12 +166,12 @@ func RunWhoisTool(ctx context.Context, pythonPath, toolPath string, domains []st
 		return map[string]*WhoisToolInfo{}, nil
 	}
 	joined := strings.Join(domains, ",")
-	timeoutSeconds := int(timeout.Seconds())
+	timeoutSeconds := timeout.Seconds()
 	if timeoutSeconds <= 0 {
 		timeoutSeconds = 8
 	}
 
-	args := []string{toolPath, "--list", joined, "--timeout", fmt.Sprintf("%d", timeoutSeconds)}
+	args := []string{toolPath, "--list", joined, "--timeout", fmt.Sprintf("%.3f", timeoutSeconds)}
 	if workers > 0 {
 		args = append(args, "--workers", fmt.Sprintf("%d", workers))
 	}

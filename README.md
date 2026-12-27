@@ -159,7 +159,8 @@ Run DNS + WHOIS/RDAP in one shot (enabled by default; pass `--whois=false` to di
 ```
 
 The helper caches results by registrable (root) domain to avoid repeated WHOIS/RDAP lookups across subdomains. Cache defaults to `~/.cache/dnsgeeo-whois-cache.json` with a 24-hour TTL (Docker compose in this repo sets 48 hours via env).
-Only successful WHOIS/RDAP results are cached. Cached responses include `whois.cache_hit=true`.
+Only successful WHOIS/RDAP results are cached. Cached responses include `whois.cache_hit=true`, and `whois.whois_fetched_at` says when the answer was looked up.
+Set `whois_refresh: true` (`/resolve` and the MCP tool; `DNSGEEO_WHOIS_REFRESH=1` for the CLI) to look a domain up again although an answer is saved. When the registry refuses, fails or does not answer in time, or a refresh limit is reached, you get the saved answer with its date and the reason in `whois.whois_refresh_error`. With nothing saved it is an ordinary lookup.
 WHOIS/RDAP output includes `is_afraid_hosted` (always present; `true` when nameservers end with `.afraid.org`).
 WHOIS/RDAP output includes `psl_is_private` (always present) when the hostname is under a PSL PRIVATE suffix (often multi-tenant or user-controlled subdomains), plus `psl_private_suffix` / `psl_public_suffix` for context. When available, `psl_private_owner` is populated from PSL private section comments. For private suffixes, WHOIS/RDAP queries use the private suffix apex (e.g., `duckdns.org`) rather than the full subdomain.
 WHOIS/RDAP output includes DDNS provider hints based on suffix/NS matches: `ddns_provider_by_suffix`, `ddns_providers_by_ns`, and combined `ddns_providers` (always present; arrays are `[]` when unknown).
@@ -351,6 +352,8 @@ docker compose up --build
 Environment variables:
 - `DNSGEEO_WHOIS_REDIS_URL` (optional) - Redis cache for WHOIS/RDAP
 - `DNSGEEO_WHOIS_CACHE_TTL_HOURS` (default: 24; docker-compose sets 48)
+- `DNSGEEO_WHOIS_REFRESH_INTERVAL_S` (default: 60) - Least time between two forced lookups of one domain
+- `DNSGEEO_WHOIS_REFRESH_PER_MINUTE` (default: 10) - Forced lookups a minute, all domains together
 - `DNSGEEO_CITY_DB` / `DNSGEEO_ASN_DB` (override DB paths in container)
 - `DNSGEEO_WHOIS_TOOL` / `DNSGEEO_WHOIS_PYTHON` (override WHOIS helper paths)
 - `DNSGEEO_DOH` (default: `true` in Docker) - Enable DNS over HTTPS
