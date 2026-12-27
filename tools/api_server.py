@@ -17,7 +17,7 @@ try:
     EmptyBatch,
     MAX_BODY_BYTES,
     ResolveTimeout,
-    check_batch,
+    accept_batch,
     check_binary_config,
     check_dns_allowed,
     check_doh_compatible,
@@ -25,7 +25,7 @@ try:
     effective_dns,
     flagged_keys,
     normalize_dns,
-    normalize_domains,
+    refused_rows,
     psl_args,
     run_dnsgeeo,
     run_dnsgeeo_psl_private_list,
@@ -39,7 +39,7 @@ except ImportError:
         EmptyBatch,
         MAX_BODY_BYTES,
         ResolveTimeout,
-        check_batch,
+        accept_batch,
         check_binary_config,
         check_dns_allowed,
         check_doh_compatible,
@@ -47,14 +47,14 @@ except ImportError:
         effective_dns,
         flagged_keys,
         normalize_dns,
-        normalize_domains,
+        refused_rows,
         psl_args,
         run_dnsgeeo,
         run_dnsgeeo_psl_private_list,
     )
 
 
-MAX_DOMAINS = 5000            # (server_common.check_batch holds the byte bound: the list is one --list argument)
+MAX_DOMAINS = 5000            # (server_common.accept_batch holds the byte bound: the list is one --list argument)
 _BodyCap = BodyCap            # the cap lives in server_common (the MCP port wears the same one)
 
 
@@ -117,8 +117,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         # filesystem-existence oracle (an existing file -> the binary's DB error -> 500; a missing one -> 200)
         raise HTTPException(status_code=400, detail="city_db/asn_db are server-configured; they cannot be set per request")
     try:
-        domains = normalize_domains(req.domains)   # the names as the binary splits them: validated one by one
-        check_batch(domains)   # BYTES, as execve counts them
+        domains, refused = accept_batch(req.domains)   # the names as the binary splits them, judged one by one; the bounds in BYTES, as execve counts them
     except (EmptyBatch, BadDomain) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
@@ -166,7 +165,7 @@ def resolve(req: ResolveRequest) -> Dict[str, Any]:
         _log.error("resolve failed: %s", exc)   # the detail (the binary's stderr) stays in the server log: it can name internal hosts
         raise HTTPException(status_code=500, detail="dnsgeeo failed; see the server log") from exc
 
-    return {"results": results}
+    return {"results": (results or []) + refused_rows(refused)}
 
 
 @app.get("/psl-private-list")

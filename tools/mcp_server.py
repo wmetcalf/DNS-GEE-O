@@ -12,7 +12,7 @@ try:
     BodyCap,
     MAX_BODY_BYTES,
     ResolveTimeout,
-    check_batch,
+    accept_batch,
     check_binary_config,
     check_dns_allowed,
     check_doh_compatible,
@@ -20,7 +20,7 @@ try:
     effective_dns,
     flagged_keys,
     normalize_dns,
-    normalize_domains,
+    refused_rows,
     psl_args,
     run_dnsgeeo,
     run_dnsgeeo_psl_private_list,
@@ -31,7 +31,7 @@ except ImportError:
         BodyCap,
         MAX_BODY_BYTES,
         ResolveTimeout,
-        check_batch,
+        accept_batch,
         check_binary_config,
         check_dns_allowed,
         check_doh_compatible,
@@ -39,7 +39,7 @@ except ImportError:
         effective_dns,
         flagged_keys,
         normalize_dns,
-        normalize_domains,
+        refused_rows,
         psl_args,
         run_dnsgeeo,
         run_dnsgeeo_psl_private_list,
@@ -139,8 +139,7 @@ def dnsgeeo_resolve(
     """
     if city_db or asn_db:   # a caller-supplied path was a filesystem-existence oracle (see api_server)
         raise ValueError("city_db/asn_db are server-configured; they cannot be set per call")
-    domains = normalize_domains(domains)   # the names as the binary splits them: validated one by one, the caller's error by name
-    check_batch(domains)
+    domains, refused = accept_batch(domains)   # the names as the binary splits them, judged one by one; a batch with no name is the caller's error
     dns = normalize_dns(dns)   # "" and whitespace mean the default, exactly as run_dnsgeeo reads them
     opts = dict(dns=dns, timeout_ms=timeout_ms, parallel=parallel, prefer_ipv6=prefer_ipv6, check_malicious=check_malicious, city_db=city_db,
                 asn_db=asn_db, whois=whois, whois_timeout_ms=whois_timeout_ms, doh=doh, signals=signals)
@@ -180,7 +179,7 @@ def dnsgeeo_resolve(
         raise ValueError(str(exc)) from None
     except Exception as exc:  # noqa: BLE001 — an OSError from spawning the binary (a missing DNSGEEO_BIN) named the server's path to the caller
         raise ValueError(_failed(exc)) from None
-    return {"results": results}
+    return {"results": (results or []) + refused_rows(refused)}
 
 
 @_tool

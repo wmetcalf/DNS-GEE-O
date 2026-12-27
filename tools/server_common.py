@@ -115,28 +115,48 @@ def _joiner_out_of_place(t: str) -> bool:
     return any(c in "\u200c\u200d" and (i == 0 or t[i - 1].isascii()) for i, c in enumerate(t))
 
 
-def normalize_domains(domains) -> list:
-    """The names AS THE BINARY WILL READ THEM: the list becomes one comma-joined --list argument that the
-    binary splits on commas, trims and drops blanks — so validate the split names, not the entries.
-    `[","]` and `[" , "]` are empty (EmptyBatch); one entry holding 12,000 comma-separated names is 12,000
-    names against MAX_DOMAINS; a token that is not argv-safe (a leading '-' aborts the WHOIS helper's
-    argparse for the whole batch; a NUL or control byte, a lone surrogate, a space or a '/' — what Popen
-    or the joined --list cannot carry) is BadDomain. Hostname GRAMMAR is not judged here: '*', odd labels
-    and IDN pass to the binary, and the WHOIS helper answers a non-hostname by name."""
+def split_names(domains) -> tuple:
+    """(names, refused): the names AS THE BINARY WILL READ THEM, and the entries that are not names. The list
+    becomes one comma-joined --list argument that the binary splits on commas, trims and drops blanks — so
+    judge the split names, not the entries. `[","]` and `[" , "]` are empty (EmptyBatch); one entry holding
+    12,000 comma-separated names is 12,000 names against MAX_DOMAINS; a token that is not argv-safe (a leading
+    '-' aborts the WHOIS helper's argparse for the whole batch; a NUL or control byte, a lone surrogate, a space
+    or a '/' — what Popen or the joined --list cannot carry) is refused. ONLY THAT TOKEN: a sandbox's batch holds
+    names malware chose, and one of them must not cost the others their answers. Hostname GRAMMAR is not judged
+    here: '*', odd labels and IDN pass to the binary, and the WHOIS helper answers a non-hostname by name."""
     if not domains:
         raise EmptyBatch("domains list is empty")
-    names = []
+    names, refused = [], []
     for entry in domains:
         for token in str(entry).split(","):
             t = token.strip()
             if not t:
                 continue
-            if not _DOMAIN_RE.fullmatch(t) or t.startswith("-") or any(_is_invisible(c) for c in t) or _joiner_out_of_place(t):
-                raise BadDomain(f"not a domain name: {t[:80]!r}")
-            names.append(t)
-    if not names:
+            odd = not _DOMAIN_RE.fullmatch(t) or t.startswith("-") or any(_is_invisible(c) for c in t) or _joiner_out_of_place(t)
+            (refused if odd else names).append(t)
+    if not names and not refused:
         raise EmptyBatch("domains list has no names: every entry is blank")
-    return names
+    return names, refused
+
+
+def _visible(t: str) -> str:
+    """`t` with what cannot be seen or encoded written as an escape: it goes back to the caller (see _is_invisible)."""
+    return "".join(c.encode("unicode_escape").decode() if c < " " or c == "\x7f" or _is_invisible(c) or c in "\u200c\u200d" else c for c in t)
+
+
+def refused_rows(refused) -> List[Dict[str, Any]]:
+    """A row for each entry that is not a name, so that the caller reads which one got no answer and why."""
+    return [{"domain": _visible(t), "resolved": False, "error": "not a domain name"} for t in refused]
+
+
+def accept_batch(domains) -> tuple:
+    """split_names within the bounds, refused entries counted too: (names, refused). A batch with no name at all
+    is the caller's error."""
+    names, refused = split_names(domains)
+    check_batch(names + [_visible(t) for t in refused])
+    if not names:
+        raise BadDomain(f"not a domain name: {refused[0][:80]!r}")
+    return names, refused
 
 
 def check_batch(domains) -> None:
