@@ -193,7 +193,7 @@ Encrypt all DNS traffic using RFC 8484 wire-format DoH:
 
 Known server mappings: `8.8.8.8`/`8.8.4.4` → `dns.google`, `9.9.9.9` → `dns.quad9.net` (malicious checks only). Unknown IPs with `--doh` require an `https://` URL in `--dns`.
 
-A server that fails is followed at once by the next one in `--dns`, and one that has not answered after half of the time left is asked alongside it; the first DNS answer counts. This happens once per query and stays within `--timeout-ms`. A DNS answer (`nxdomain`, `servfail`, `refused`, no records) is never asked again. The known servers are reached at their own address, so the default pair does not depend on one connection or on a system DNS lookup of `dns.google`.
+A server that fails is followed at once by the next one in `--dns`, and one that has not answered after half of the time left is asked alongside it; the first DNS answer counts. This happens once per query and stays within `--timeout-ms`. A DNS answer (`nxdomain`, `servfail`, `refused`, no records) is never asked again. The known servers are first dialed at their own address (not through a proxy), so the default pair does not depend on one connection or on a system DNS lookup of `dns.google`.
 
 Environment variable: `DNSGEEO_DOH=true`
 

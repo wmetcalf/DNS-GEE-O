@@ -180,7 +180,7 @@ func TestDoHRealAnswersAreNotRetried(t *testing.T) {
 		{dns.RcodeNameError, "nxdomain"},
 		{dns.RcodeServerFailure, "servfail"},
 		{dns.RcodeRefused, "refused"},
-		{dns.RcodeSuccess, "lookup_failed"}, // no records
+		{dns.RcodeSuccess, "no_records"},
 	} {
 		t.Run(dns.RcodeToString[tc.code], func(t *testing.T) {
 			first, second := newFakeDoH(t, rcode(tc.code)), newFakeDoH(t, answers(0))
@@ -229,6 +229,7 @@ func TestClassifyWrappedErrors(t *testing.T) {
 		{&net.DNSError{Err: "refused", Name: "example.com"}, "refused"},
 		{fmt.Errorf("doh: request failed: %w", refused), "lookup_failed"},
 		{context.Canceled, "lookup_failed"},
+		{noRecordsError("refused.example.com"), "no_records"},
 	} {
 		if got := classifyLookupError(tc.err); got != tc.want {
 			t.Errorf("%v: got %q, want %q", tc.err, got, tc.want)
@@ -247,6 +248,7 @@ func TestKnownDoHServersAreDialedAtTheirOwnAddress(t *testing.T) {
 			return nil, errors.New("no route")
 		}
 		tr := newDoHTransport(dial)
+		tr.known[server].Transport.(*http.Transport).Proxy = nil // whatever the environment says
 		msg := new(dns.Msg)
 		msg.SetQuestion("example.com.", dns.TypeA)
 		if _, err := tr.Exchange(context.Background(), msg, server); err == nil {
@@ -257,6 +259,41 @@ func TestKnownDoHServersAreDialedAtTheirOwnAddress(t *testing.T) {
 		if len(dialed) != 2 || dialed[0] != want || dialed[1] != name {
 			t.Errorf("%s: dialed %v, want %s and then %s", server, dialed, want, name)
 		}
+	}
+}
+
+func TestAnAddressThatSwallowsPacketsFallsBackToTheName(t *testing.T) {
+	names := make(chan string, 4)
+	tr := newDoHTransport(func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if addr == "8.8.8.8:443" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		names <- addr
+		return nil, errors.New("no route")
+	})
+	tr.known["8.8.8.8:53"].Transport.(*http.Transport).Proxy = nil
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	_, _ = tr.Exchange(ctx, msg, "8.8.8.8:53")
+	select {
+	case got := <-names:
+		if got != "dns.google:443" {
+			t.Fatalf("dialed %s", got)
+		}
+	default:
+		t.Fatal("the name was never dialed")
+	}
+}
+
+func TestDoHNamesTheServerThatGaveTheAddresses(t *testing.T) {
+	first := newFakeDoH(t, only(dns.TypeAAAA, silent, rcode(dns.RcodeSuccess)))
+	second := newFakeDoH(t, answers(0))
+	res, _ := lookup(t, time.Second, true, first.URL, second.URL)
+	if len(res.IPs) != 1 || res.DNSServer != second.URL {
+		t.Fatalf("got %+v, want the address and the name of the second server", res)
 	}
 }
 

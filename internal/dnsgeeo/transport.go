@@ -113,6 +113,10 @@ func (t *DoHTransport) Exchange(ctx context.Context, msg *dns.Msg, server string
 
 const dohClientTimeout = 10 * time.Second
 
+// dohAddrDial is how long a known server's own address may take to connect before its name
+// is dialed instead. http.Transport dials without the caller's deadline.
+const dohAddrDial = 500 * time.Millisecond
+
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // NewDoHTransport creates a DoHTransport with shared HTTP clients.
@@ -138,8 +142,10 @@ func newDoHTransport(dial dialFunc) *DoHTransport {
 			if addr != name { // a proxy
 				return dial(ctx, network, addr)
 			}
-			conn, err := dial(ctx, network, net.JoinHostPort(ip, "443"))
-			if err != nil && ctx.Err() == nil { // no IPv4 route: the name may have another address
+			actx, cancel := context.WithTimeout(ctx, dohAddrDial)
+			conn, err := dial(actx, network, net.JoinHostPort(ip, "443"))
+			cancel()
+			if err != nil && ctx.Err() == nil { // the name may have another address (IPv6)
 				return dial(ctx, network, addr)
 			}
 			return conn, err

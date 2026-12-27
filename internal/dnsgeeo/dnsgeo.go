@@ -242,11 +242,14 @@ func (r *RRResolver) lookupDoH(ctx context.Context, host string) ([]net.IPAddr, 
 			msgAAAA.SetQuestion(qname, dns.TypeAAAA)
 			msgAAAA.RecursionDesired = true
 
-			respAAAA, _, err := r.exchange(ctx, msgAAAA, idx)
+			respAAAA, idxAAAA, err := r.exchange(ctx, msgAAAA, idx)
 			if err != nil && len(ips) == 0 && foundCNAME == "" {
 				return nil, server, err // unanswered is not "no records"
 			}
 			if err == nil {
+				if len(ips) == 0 {
+					idx, server = idxAAAA, r.servers[idxAAAA]
+				}
 				for _, rr := range respAAAA.Answer {
 					switch v := rr.(type) {
 					case *dns.AAAA:
@@ -276,10 +279,15 @@ func (r *RRResolver) lookupDoH(ctx context.Context, host string) ([]net.IPAddr, 
 	}
 
 	if len(ips) == 0 {
-		return nil, server, fmt.Errorf("no A/AAAA records found for %s (after CNAME following)", host)
+		return nil, server, noRecordsError(host)
 	}
 	return ips, server, nil
 }
+
+// noRecordsError is an answer without an address, its CNAMEs followed.
+type noRecordsError string
+
+func (e noRecordsError) Error() string { return "no A/AAAA records found for " + string(e) }
 
 func ParseServers(csv string) []string {
 	if strings.TrimSpace(csv) == "" {
@@ -307,6 +315,9 @@ func classifyLookupError(err error) string {
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
 		return "timeout"
+	}
+	if errors.As(err, new(noRecordsError)) {
+		return "no_records" // before the text below: the name may hold any word
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
