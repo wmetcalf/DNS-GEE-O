@@ -1048,6 +1048,11 @@ class Round36Tests(unittest.TestCase):
             self.assertEqual(c.post("/resolve", json={"domains": ["a.com", "b " * server_common.MAX_DOMAINS_BYTES]}).status_code, 413)
             rb.assert_not_called()
 
+    def test_odd_names_are_counted_as_they_were_sent(self):
+        """The bound is on what the caller sent, not on the longer escaped spelling in the answer."""
+        for odd in ("\x01" * (server_common.MAX_DOMAINS_BYTES // 3), "\ud800" * 10):
+            self.assertEqual(server_common.accept_batch(["a.com", odd]), (["a.com"], [odd]))
+
     def test_mcp_one_odd_name_does_not_cost_the_batch_its_answers(self):
         try:
             from tools import mcp_server

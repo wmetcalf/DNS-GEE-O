@@ -153,7 +153,7 @@ def accept_batch(domains) -> tuple:
     """split_names within the bounds, refused entries counted too: (names, refused). A batch with no name at all
     is the caller's error."""
     names, refused = split_names(domains)
-    check_batch(names + [_visible(t) for t in refused])
+    check_batch(names + refused)
     if not names:
         raise BadDomain(f"not a domain name: {refused[0][:80]!r}")
     return names, refused
@@ -170,7 +170,7 @@ def check_batch(domains) -> None:
         raise EmptyBatch("domains list has no names: every entry is blank")
     if len(domains) > MAX_DOMAINS:
         raise ValueError(f"domains list too large: at most {MAX_DOMAINS} names per request")
-    if sum(len(str(d).encode("utf-8")) for d in domains) + len(domains) > MAX_DOMAINS_BYTES:
+    if sum(len(str(d).encode("utf-8", "surrogatepass")) for d in domains) + len(domains) > MAX_DOMAINS_BYTES:
         raise ValueError(f"domains list too large: at most {MAX_DOMAINS_BYTES} bytes of names per request (the list is one argument to the binary)")
 
 
